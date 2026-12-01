@@ -2585,8 +2585,13 @@ impl<'a> Sampler<'a> {
         }
     }
 
-    /// 点に最も近い表面の要素の番号 (`cells`の位置)。点と要素の距離が、その要素の最も短い辺の
+    /// 点に最も近い表面の要素の番号 (`cells`の位置)。点と要素の距離が、その要素の最も長い辺の
     /// 1.5倍以内に無ければ候補としない。
+    ///
+    /// 最も長い辺を使うのは、壁の要素の面内の境界が四分木の葉の単位で決まるためである。厚さの
+    /// 面は部品の面に合うが、面内の境界と部品の稜線の間には葉の一辺程度の差が残る。最も短い辺
+    /// (厚さ) を基準にすると、格子より十分薄い壁で稜線上の頂点が値を失う。八分木のcellは立方体で
+    /// あり、壁の面で分けたcellの最も長い辺は分ける前の一辺に等しい。
     fn nearest(&self, point: [f32; 3]) -> Option<usize> {
         let p: [f64; 3] = point.map(f64::from);
         let reach = 1.5 * self.bucket;
@@ -2605,10 +2610,8 @@ impl<'a> Sampler<'a> {
                             .map(|a| (cell[a] - p[a]).max(p[a] - cell[a + 3]).max(0.0).powi(2))
                             .sum::<f64>()
                             .sqrt();
-                        let shortest = (0..3)
-                            .map(|a| cell[a + 3] - cell[a])
-                            .fold(f64::MAX, f64::min);
-                        if gap > 1.5 * shortest {
+                        let longest = (0..3).map(|a| cell[a + 3] - cell[a]).fold(0.0, f64::max);
+                        if gap > 1.5 * longest {
                             continue;
                         }
                         // 距離が等しければ中心の近い要素を選ぶ。
@@ -2634,7 +2637,7 @@ impl<'a> Sampler<'a> {
     }
 }
 
-/// 点ごとの、最も近い表面の要素の値と、その要素が判定しない近傍にあるか。要素の最も短い辺の
+/// 点ごとの、最も近い表面の要素の値と、その要素が判定しない近傍にあるか。要素の最も長い辺の
 /// 1.5倍以内に表面の要素が無い点の値はNaNとする。点はviewerの部品meshの頂点で、組立座標である。
 pub fn sample(field: &Field, points: &[[f32; 3]]) -> (Vec<f32>, Vec<bool>) {
     let sampler = Sampler::new(field);
@@ -3510,6 +3513,31 @@ mod tests {
             &[[at as f32, 9.0, (48.0 - 3.0 * (1.0 - 0.5f64.sqrt())) as f32]],
         );
         assert!(values[0] > 0.0, "{values:?}");
+    }
+
+    #[test]
+    fn thin_wall_field_reaches_edges_off_the_in_plane_grid() {
+        // 厚さ0.1 mm、面内の一辺1 mmの壁の要素。部品の稜線が面内の境界から0.4 mm外にあっても、
+        // 稜線上の頂点は値を持つ。厚さの1.5倍 (0.15 mm) を基準にすると値を失う。
+        let field = Field {
+            case: "bend".into(),
+            quantity: Quantity::Stress,
+            part: "plate".into(),
+            unit: "MPa".into(),
+            limit: None,
+            reference: 0.0,
+            pitch: 1.0,
+            max_pitch: None,
+            cells: vec![[0.0, 0.0, 0.0, 1.0, 1.0, 0.1]],
+            values: vec![5.0],
+            excluded: Vec::new(),
+            exclusion_mm: None,
+            min_exclusion_mm: None,
+        };
+        let (values, _) = sample(&field, &[[1.4, 0.5, 0.1], [0.5, 0.5, 1.8]]);
+        assert_eq!(values[0], 5.0);
+        // 最も長い辺の1.5倍より離れた点は値を持たない。
+        assert!(values[1].is_nan(), "{values:?}");
     }
 
     #[test]
