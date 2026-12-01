@@ -1,8 +1,9 @@
 //! CADカーネルから独立した意味モデルとpreflight検証。
 
+mod amg;
 pub mod analysis;
+mod boxmesh;
 pub mod mesh;
-mod multigrid;
 mod octree;
 pub mod voxel;
 

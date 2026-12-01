@@ -10,18 +10,22 @@
 //! 細分とともに縮まなければ評価しない。収束した量は残りの差を見積もって安全側に外挿し、上限と
 //! 比べる。拘束と荷重の近傍の応力は判定せず、未評価として残す。
 //!
-//! 強度のケースでは、薄い部材と丸みの周りのcellを最大3段まで8分割する (`Refinement`)。3つの
-//! 格子は同じ段を基準の間隔h、2h、4hに適用したもので、各所の一辺はs、2s、4sとなる。
+//! 強度のケースでは、薄い壁を厚さ方向に1要素の六面体 (壁の要素) で表し、要素の面を壁の面に
+//! 合わせる。壁でない薄い部材と丸みの周りは、cellを最大3段まで8分割する (`Refinement`)。3つの
+//! 格子は同じ段を基準の間隔h、2h、4hに適用したもので、各所の面内の一辺はs、2s、4sとなる。
+//! 壁の要素と八分木のcellは揃わないため、互いの面に乗る節点を線形補間の拘束でつなぎ
+//! (`boxmesh`)、連立方程式は代数的マルチグリッドを前処理とする共役勾配法で解く (`amg`)。
 
-use crate::multigrid::{CORNERS, Geometry, Hierarchy, Level};
-use crate::octree::{Cell, Constraints, Locator, Tree, constraints, corner};
+use crate::amg::{Csr, Hierarchy};
+use crate::boxmesh::{Block, BoxMesh, Patch, Rank, face_axes};
+use crate::octree::{CORNERS, Cell, Tree};
 use crate::voxel::Grid;
 use crate::{
     Anchor, Check, Location, MAX_LOCATIONS, Material, Model, Operation, Part, Rule, Shape, Status,
     identifier,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 /// 1つのmodelが持てる解析ケースの上限。種類ごとである。
@@ -393,11 +397,13 @@ fn gauss_points() -> [[f64; 3]; 8] {
     })
 }
 
-/// ひずみ (Voigt表記: xx, yy, zz, yz, xz, xy) を節点変位から求める行列。一辺1の要素。
-fn strain_matrix(xi: [f64; 3]) -> [[f64; 24]; 6] {
+/// ひずみ (Voigt表記: xx, yy, zz, yz, xz, xy) を節点変位から求める行列。辺の長さ`size`の直方体の
+/// 要素の、局所座標`xi` (0〜1) での値。
+fn strain_matrix(xi: [f64; 3], size: [f64; 3]) -> [[f64; 24]; 6] {
     let gradients = shape_gradients(xi);
     let mut b = [[0.0; 24]; 6];
     for (a, g) in gradients.iter().enumerate() {
+        let g: [f64; 3] = std::array::from_fn(|axis| g[axis] / size[axis]);
         let column = 3 * a;
         b[0][column] = g[0];
         b[1][column + 1] = g[1];
@@ -426,11 +432,11 @@ fn elasticity(poisson: f64) -> [[f64; 6]; 6] {
 }
 
 /// 非適合モードのひずみの行列。軸kの気泡関数4t(1-t)を変位の3成分に持たせた9自由度で、
-/// 列は3k + 成分の順。一辺1の要素。
-fn bubble_matrix(xi: [f64; 3]) -> [[f64; 9]; 6] {
+/// 列は3k + 成分の順。辺の長さ`size`の直方体の要素。
+fn bubble_matrix(xi: [f64; 3], size: [f64; 3]) -> [[f64; 9]; 6] {
     let mut g = [[0.0; 9]; 6];
     for axis in 0..3 {
-        let slope = 4.0 * (1.0 - 2.0 * xi[axis]);
+        let slope = 4.0 * (1.0 - 2.0 * xi[axis]) / size[axis];
         let column = 3 * axis;
         let mut gradient = [0.0; 3];
         gradient[axis] = slope;
@@ -447,17 +453,19 @@ fn bubble_matrix(xi: [f64; 3]) -> [[f64; 9]; 6] {
     g
 }
 
-/// ヤング率1、一辺1の要素。一辺L、ヤング率Eの要素では剛性がE·L倍となり、`internal`は変わらない。
-struct UnitElement {
+/// ヤング率1の直方体の要素。ヤング率Eの要素では剛性がE倍となり、`internal`は変わらない。
+struct BoxElement {
+    size: [f64; 3],
     /// 非適合モードを静的縮約した剛性行列。
     stiffness: Vec<[f64; 24]>,
     /// 節点変位から非適合モードの振幅を求める行列。
     internal: [[f64; 24]; 9],
 }
 
-/// `A^T D C`の2×2×2 Gauss積分。
+/// `A^T D C`の2×2×2 Gauss積分。`volume`は要素の体積である。
 fn integrate<const M: usize, const N: usize>(
     d: &[[f64; 6]; 6],
+    volume: f64,
     left: impl Fn([f64; 3]) -> [[f64; M]; 6],
     right: impl Fn([f64; 3]) -> [[f64; N]; 6],
 ) -> Vec<[f64; N]> {
@@ -470,7 +478,7 @@ fn integrate<const M: usize, const N: usize>(
         });
         for (i, row) in k.iter_mut().enumerate() {
             for (j, value) in row.iter_mut().enumerate() {
-                *value += (0..6).map(|m| a[m][i] * dc[m][j]).sum::<f64>() / 8.0;
+                *value += volume * (0..6).map(|m| a[m][i] * dc[m][j]).sum::<f64>() / 8.0;
             }
         }
     }
@@ -503,13 +511,30 @@ fn invert<const N: usize>(matrix: &[[f64; N]]) -> [[f64; N]; N] {
 
 /// 非適合モード (Wilsonの要素) を加えた8節点六面体要素。完全積分の8節点要素は曲げで
 /// 寄生的なせん断ひずみを生じて硬くなり、薄い壁を数要素で表す格子では変位を過小に見積もる。
-/// 非適合モードは要素内の2次の変形を表し、立方体の要素では純曲げを厳密に表す。要素内で
-/// 静的縮約するため、連立方程式の大きさは変わらない。
-fn unit_element(poisson: f64) -> UnitElement {
+/// 非適合モードは要素内の2次の変形を表し、直方体の要素では縦横比によらず純曲げを厳密に表す。
+/// 厚さ方向の非適合モードはPoisson効果による厚さ方向のひずみの変化を表す。要素内で静的縮約する
+/// ため、連立方程式の大きさは変わらない。
+fn box_element(poisson: f64, size: [f64; 3]) -> BoxElement {
     let d = elasticity(poisson);
-    let k_uu = integrate(&d, strain_matrix, strain_matrix);
-    let k_ua = integrate(&d, strain_matrix, bubble_matrix);
-    let k_aa = integrate(&d, bubble_matrix, bubble_matrix);
+    let volume = size.iter().product();
+    let k_uu = integrate(
+        &d,
+        volume,
+        |xi| strain_matrix(xi, size),
+        |xi| strain_matrix(xi, size),
+    );
+    let k_ua = integrate(
+        &d,
+        volume,
+        |xi| strain_matrix(xi, size),
+        |xi| bubble_matrix(xi, size),
+    );
+    let k_aa = integrate(
+        &d,
+        volume,
+        |xi| bubble_matrix(xi, size),
+        |xi| bubble_matrix(xi, size),
+    );
     let inverse = invert::<9>(&k_aa);
     let internal: [[f64; 24]; 9] = std::array::from_fn(|i| {
         std::array::from_fn(|j| -(0..9).map(|m| inverse[i][m] * k_ua[j][m]).sum::<f64>())
@@ -520,20 +545,26 @@ fn unit_element(poisson: f64) -> UnitElement {
             *value += (0..9).map(|m| k_ua[i][m] * internal[m][j]).sum::<f64>();
         }
     }
-    UnitElement {
+    BoxElement {
+        size,
         stiffness,
         internal,
     }
 }
 
-/// 熱伝導率1、一辺1の要素の伝導行列。一辺L、熱伝導率kの要素ではk·L倍となる。
-fn unit_conduction() -> [[f64; 8]; 8] {
-    let mut k = [[0.0; 8]; 8];
+/// 熱伝導率1の直方体の要素の伝導行列。
+fn box_conduction(size: [f64; 3]) -> Vec<f64> {
+    let volume: f64 = size.iter().product();
+    let mut k = vec![0.0; 64];
     for point in gauss_points() {
         let g = shape_gradients(point);
-        for (row, gi) in k.iter_mut().zip(&g) {
-            for (value, gj) in row.iter_mut().zip(&g) {
-                *value += (0..3).map(|axis| gi[axis] * gj[axis]).sum::<f64>() / 8.0;
+        for i in 0..8 {
+            for j in 0..8 {
+                k[i * 8 + j] += volume
+                    * (0..3)
+                        .map(|axis| g[i][axis] * g[j][axis] / (size[axis] * size[axis]))
+                        .sum::<f64>()
+                    / 8.0;
             }
         }
     }
@@ -546,10 +577,18 @@ const MAX_REFINEMENT: u32 = 3;
 const CELLS_ACROSS: f64 = 3.0;
 /// 最も粗い格子で、丸みの半径が持つcellの数。
 const CELLS_PER_RADIUS: f64 = 1.5;
-/// 1つの格子の要素の上限。弾性では約450万自由度に当たる。
+/// 壁とみなす部材の、面内の2軸の材料の区間の長さの、厚さに対する比の下限。
+const PLATE_RATIO: f64 = 2.0;
+/// 1つの格子の要素の上限。
 const MAX_ELEMENTS: usize = 1_500_000;
 /// 分割の途中で数える葉 (空のcellを含む) の上限。
 const MAX_LEAVES: usize = 8 * MAX_ELEMENTS;
+/// 1つの格子の連立方程式の未知数の上限。疎行列を組み立てるため、記憶は約1 GBとなる。
+const MAX_UNKNOWNS: usize = 1_200_000;
+/// 壁の面を求める二分探索の反復回数。
+const BISECTION_STEPS: usize = 60;
+/// 壁の要素の印 (`Refinement::walls`) で、壁でないcell。
+const NOT_WALL: u8 = 3;
 
 /// 部品が点を含むか。追加の形状のいずれかに含まれ、除去の形状のいずれにも含まれない点で、
 /// 格子化 (`Grid::fill`) と同じ判定である。
@@ -563,20 +602,41 @@ fn part_contains(part: &Part, point: [f64; 3]) -> bool {
     inside(Operation::Add) && !inside(Operation::Cut)
 }
 
-/// 局所的に細かくする段。部品を格子間隔の半分の格子で測り、cellごとに段kを持つ。段kの所では
-/// 要素の一辺sを格子間隔hの1/2^kとする。
+/// 薄い壁と、局所的に細かくする段。部品を格子間隔の半分の格子で測る。
 ///
-/// 最も粗い格子 (4s) で、軸方向の厚さtが`CELLS_ACROSS`個、丸みの半径rが`CELLS_PER_RADIUS`個の
-/// cellを持つよう、s ≤ t/12、s ≤ r/6とする。tは材料のcellを通る3軸の材料の区間の長さの最小で
-/// ある。丸みは、その形状の外接boxを半径だけ広げた範囲の材料に適用する。
+/// cellごとに、それを通るx、y、zの3軸の材料の区間の長さを測る。最も短い軸aの長さtが、
+/// 八分木で細かくする必要のある厚さ (12h未満) で、他の2軸の長さがいずれもtの2倍以上なら、
+/// そのcellを軸aの壁とする。壁は厚さ方向に1要素の六面体で表し、要素の面を壁の面に合わせる。
+/// 非適合モード付きの直方体の要素は、厚さ方向に1要素で曲げを厳密に表すため、厚さ方向には
+/// 細かくしない。面内の一辺sは、最も粗い格子 (4s) で面内の2軸の短い方が`CELLS_ACROSS`個の
+/// cellを持つよう、s ≤ 面内の長さ/12とする。
+///
+/// 壁でないcellは八分木で細かくする。段kの所では要素の一辺sを格子間隔hの1/2^kとし、最も
+/// 粗い格子で軸方向の厚さtが`CELLS_ACROSS`個、丸みの半径rが`CELLS_PER_RADIUS`個のcellを
+/// 持つよう、s ≤ t/12、s ≤ r/6とする。丸みは、その形状の外接boxを半径だけ広げた範囲の材料に
+/// 適用する。
 struct Refinement {
     /// 厚さを測った格子。
     grid: Grid,
+    /// 八分木の段。壁のcellでは0。
     levels: Vec<u8>,
+    /// 壁の軸。壁でないcellでは`NOT_WALL`。
+    walls: Vec<u8>,
+    /// 軸ごとに、その軸に沿って並ぶcellの列の、壁の面内の段の最大に1を足した値。列に壁が
+    /// 無ければ0。面内の2軸の番号の順に並ぶ。
+    columns: [Vec<u8>; 3],
+    /// 軸ごとの、形状の軸に垂直な平面の座標。二分探索で求めた壁の面をこの値に揃える。
+    planes: [Vec<f64>; 3],
+}
+
+/// 軸`axis`の列の、面内の2軸の番号の位置。
+fn column_index(grid: &Grid, axis: usize, b: usize, c: usize) -> usize {
+    let [first, _] = face_axes(axis);
+    c * grid.size[first] + b
 }
 
 impl Refinement {
-    /// 細かくする所が無ければNone。
+    /// 細かくする所も壁も無ければNone。
     fn new(part: &Part, pitch: f64) -> Result<Option<Self>, Unsolved> {
         let grid = Grid::rasterize_midpoint(part, pitch / 2.0).map_err(|reason| {
             format!(
@@ -591,8 +651,8 @@ impl Refinement {
         };
         let [nx, ny, _] = grid.size;
         let count = grid.occupied.len();
-        let mut runs = vec![u32::MAX; count];
-        for axis in 0..3 {
+        let mut runs: [Vec<u32>; 3] = std::array::from_fn(|_| vec![0; count]);
+        for (axis, slots) in runs.iter_mut().enumerate() {
             let stride = [1, nx, nx * ny][axis];
             let length = grid.size[axis];
             for start in (0..count).filter(|i| (i / stride) % length == 0) {
@@ -606,25 +666,30 @@ impl Refinement {
                     while k < length && grid.occupied[start + k * stride] {
                         k += 1;
                     }
-                    let run = (k - first) as u32;
                     for j in first..k {
-                        let slot = &mut runs[start + j * stride];
-                        *slot = (*slot).min(run);
+                        slots[start + j * stride] = (k - first) as u32;
                     }
                 }
             }
         }
-        let mut levels: Vec<u8> = runs
-            .iter()
-            .zip(&grid.occupied)
-            .map(|(run, solid)| {
-                if *solid {
-                    level(f64::from(*run) * grid.pitch / (4.0 * CELLS_ACROSS))
-                } else {
-                    0
-                }
-            })
-            .collect();
+        let limit = 4.0 * CELLS_ACROSS * pitch;
+        let mut levels = vec![0u8; count];
+        let mut walls = vec![NOT_WALL; count];
+        let mut wall_levels = vec![0u8; count];
+        for i in (0..count).filter(|i| grid.occupied[*i]) {
+            let r = [runs[0][i], runs[1][i], runs[2][i]].map(f64::from);
+            let a = (0..3)
+                .min_by(|p, q| r[*p].total_cmp(&r[*q]))
+                .expect("three axes");
+            let [b, c] = face_axes(a);
+            let thin = r[a] * grid.pitch < limit;
+            if thin && r[b] >= PLATE_RATIO * r[a] && r[c] >= PLATE_RATIO * r[a] {
+                walls[i] = a as u8;
+                wall_levels[i] = level(r[b].min(r[c]) * grid.pitch / (4.0 * CELLS_ACROSS));
+            } else {
+                levels[i] = level(r[a] * grid.pitch / (4.0 * CELLS_ACROSS));
+            }
+        }
         for feature in &part.features {
             let Shape::Fillet { radius, .. } = feature.shape else {
                 continue;
@@ -636,20 +701,62 @@ impl Refinement {
                 for y in ranges[1].clone() {
                     for x in ranges[0].clone() {
                         let index = grid.index(x, y, z);
-                        if grid.occupied[index] {
+                        if !grid.occupied[index] {
+                            continue;
+                        }
+                        if walls[index] == NOT_WALL {
                             levels[index] = levels[index].max(k);
+                        } else {
+                            wall_levels[index] = wall_levels[index].max(k);
                         }
                     }
                 }
             }
         }
-        if levels.iter().all(|level| *level == 0) {
+        if levels.iter().all(|l| *l == 0) && walls.iter().all(|w| *w == NOT_WALL) {
             return Ok(None);
         }
-        Ok(Some(Self { grid, levels }))
+        let columns = std::array::from_fn(|axis| {
+            let [b, c] = face_axes(axis);
+            let mut column = vec![0u8; grid.size[b] * grid.size[c]];
+            for z in 0..grid.size[2] {
+                for y in 0..grid.size[1] {
+                    for x in 0..grid.size[0] {
+                        let index = grid.index(x, y, z);
+                        if usize::from(walls[index]) != axis {
+                            continue;
+                        }
+                        let xyz = [x, y, z];
+                        let slot = &mut column[column_index(&grid, axis, xyz[b], xyz[c])];
+                        *slot = (*slot).max(wall_levels[index] + 1);
+                    }
+                }
+            }
+            column
+        });
+        let planes = std::array::from_fn(|axis| {
+            let mut values: Vec<f64> = part
+                .features
+                .iter()
+                .flat_map(|f| {
+                    let (low, high) = f.shape.aabb();
+                    [low[axis], high[axis]]
+                })
+                .collect();
+            values.sort_by(f64::total_cmp);
+            values.dedup();
+            values
+        });
+        Ok(Some(Self {
+            grid,
+            levels,
+            walls,
+            columns,
+            planes,
+        }))
     }
 
-    /// box (mm) に重なる、厚さを測ったcellの段の最大。
+    /// box (mm) に重なる、厚さを測ったcellの八分木の段の最大。
     fn depth(&self, low: [f64; 3], high: [f64; 3]) -> u32 {
         // 格子の境界に揃った箱が隣のcellを含まないよう、わずかに縮める。
         let margin = 1e-6 * self.grid.pitch;
@@ -668,6 +775,107 @@ impl Refinement {
         }
         depth
     }
+
+    /// 軸`axis`の壁の、面内のbox (mm、`axis`の座標は問わない) に重なる列の面内の段の最大。
+    /// 列に壁が無ければNone。
+    fn wall_depth(&self, axis: usize, low: [f64; 3], high: [f64; 3]) -> Option<u32> {
+        let margin = 1e-6 * self.grid.pitch;
+        let ranges = cell_ranges(
+            &self.grid,
+            low.map(|v| v + margin),
+            high.map(|v| v - margin),
+        );
+        let [b, c] = face_axes(axis);
+        let mut depth: Option<u32> = None;
+        for ic in ranges[c].clone() {
+            for ib in ranges[b].clone() {
+                let value = self.columns[axis][column_index(&self.grid, axis, ib, ic)];
+                if value > 0 {
+                    depth = Some(depth.unwrap_or(0).max(u32::from(value - 1)));
+                }
+            }
+        }
+        depth
+    }
+
+    /// 面内の点`point` (mm、`axis`の座標は問わない) を通る軸`axis`の直線上の、軸`axis`の壁の
+    /// 区間。区間の端は壁の面で、形状から二分探索で求め、形状の平面の座標に揃える。直線は点を
+    /// 含む厚さの格子のcellの中心を通る。
+    fn wall_runs(&self, part: &Part, axis: usize, point: [f64; 3]) -> Vec<(f64, f64)> {
+        let grid = &self.grid;
+        let [b, c] = face_axes(axis);
+        let index = |k: usize, value: f64| -> Option<usize> {
+            let corner = grid.origin[k] - grid.pitch / 2.0;
+            let i = ((value - corner) / grid.pitch).floor();
+            (i >= 0.0 && (i as usize) < grid.size[k]).then_some(i as usize)
+        };
+        let (Some(ib), Some(ic)) = (index(b, point[b]), index(c, point[c])) else {
+            return Vec::new();
+        };
+        let mut line = [0.0; 3];
+        line[b] = grid.centre(b, ib);
+        line[c] = grid.centre(c, ic);
+        let at = |value: f64| {
+            let mut p = line;
+            p[axis] = value;
+            p
+        };
+        let cell = |k: usize| {
+            let mut xyz = [0usize; 3];
+            xyz[axis] = k;
+            xyz[b] = ib;
+            xyz[c] = ic;
+            grid.index(xyz[0], xyz[1], xyz[2])
+        };
+        // 内側の点`inside`と外側の点`outside`の間の面。
+        let face = |inside: f64, outside: f64| -> f64 {
+            let (mut a, mut z) = (inside, outside);
+            for _ in 0..BISECTION_STEPS {
+                let middle = (a + z) / 2.0;
+                if part_contains(part, at(middle)) {
+                    a = middle;
+                } else {
+                    z = middle;
+                }
+            }
+            let value = (a + z) / 2.0;
+            let tolerance = 1e-6 * grid.pitch;
+            let planes = &self.planes[axis];
+            let k = planes.partition_point(|p| *p < value);
+            [k.checked_sub(1), Some(k)]
+                .into_iter()
+                .flatten()
+                .filter_map(|k| planes.get(k))
+                .find(|p| (*p - value).abs() <= tolerance)
+                .copied()
+                .unwrap_or(value)
+        };
+        let length = grid.size[axis];
+        let mut runs = Vec::new();
+        let mut k = 0;
+        while k < length {
+            if !grid.occupied[cell(k)] {
+                k += 1;
+                continue;
+            }
+            let first = k;
+            while k < length && grid.occupied[cell(k)] {
+                k += 1;
+            }
+            if (first..k).all(|j| usize::from(self.walls[cell(j)]) == axis) {
+                let low = face(
+                    grid.centre(axis, first),
+                    grid.centre(axis, first) - grid.pitch,
+                );
+                let high = face(
+                    grid.centre(axis, k - 1),
+                    grid.centre(axis, k - 1) + grid.pitch,
+                );
+                runs.push((low, high));
+            }
+        }
+        runs
+    }
 }
 
 /// box (mm) に重なる格子のcellの、各軸の番号の範囲。
@@ -685,37 +893,24 @@ fn cell_ranges(grid: &Grid, low: [f64; 3], high: [f64; 3]) -> [Range<usize>; 3] 
     })
 }
 
-/// 解析の格子の配置。基準の格子 (間隔`pitch`) のcellを局所的に分割した八分木の、材料のcell。
+/// 解析の格子。八分木のcellと壁の要素からなる。
 struct Layout {
-    /// 格子座標の原点 (基準の格子の最初のcellの最小の隅) と単位。単位はmm。
+    boxes: BoxMesh,
+    /// 要素ごとの面内の一辺 (八分木のcellでは一辺)。単位はmm。
+    pitch: Vec<f64>,
+    /// 壁の要素の数。
+    walls: usize,
+    /// 八分木の格子座標の原点と単位。単位はmm。
     origin: [f64; 3],
     unit: f64,
-    /// 要素のcell。最小の隅のzの順に並ぶ。
-    cells: Vec<Cell>,
 }
 
 impl Layout {
-    /// 要素の一辺。単位はmm。
-    fn size_mm(&self, element: usize) -> f64 {
-        self.cells[element].1 as f64 * self.unit
-    }
-
-    fn point(&self, lattice: [f64; 3]) -> [f64; 3] {
-        std::array::from_fn(|axis| self.origin[axis] + lattice[axis] * self.unit)
-    }
-
-    fn centre(&self, element: usize) -> [f64; 3] {
-        let (at, size) = self.cells[element];
-        self.point(std::array::from_fn(|axis| {
-            at[axis] as f64 + size as f64 / 2.0
-        }))
-    }
-
-    /// 要素の一辺の最小と最大。単位はmm。
+    /// 要素の一辺 (面内) の最小と最大。単位はmm。
     fn pitches(&self) -> (f64, f64) {
-        (0..self.cells.len())
-            .map(|e| self.size_mm(e))
-            .fold((f64::INFINITY, 0.0), |(lo, hi), s| (lo.min(s), hi.max(s)))
+        self.pitch
+            .iter()
+            .fold((f64::INFINITY, 0.0), |(lo, hi), s| (lo.min(*s), hi.max(*s)))
     }
 
     /// 格子間隔の表記。一様な格子では1つの値、細かくした格子では最小から最大まで。
@@ -723,53 +918,14 @@ impl Layout {
         range_label(self.pitches(), 1.0)
     }
 
+    fn centre(&self, element: usize) -> [f64; 3] {
+        self.boxes.blocks[element].centre()
+    }
+
     /// maskの要素の、面を共有して連結する成分ごとの外接box。大きい成分から`MAX_LOCATIONS`件
     /// までと、成分の総数。
     fn locations(&self, mask: &[bool]) -> (Vec<Location>, usize) {
-        let locator = Locator::new(&self.cells);
-        let mut parent: Vec<usize> = (0..self.cells.len()).collect();
-        fn root(parent: &mut [usize], mut node: usize) -> usize {
-            while parent[node] != node {
-                parent[node] = parent[parent[node]];
-                node = parent[node];
-            }
-            node
-        }
-        for (e, cell) in self.cells.iter().enumerate() {
-            if !mask[e] {
-                continue;
-            }
-            for (axis, positive, quarter) in face_probes() {
-                if let Some(k) = locator.find(&self.cells, probe(cell, axis, positive, quarter), 4)
-                    && mask[k]
-                {
-                    let (a, b) = (root(&mut parent, e), root(&mut parent, k));
-                    parent[a.max(b)] = a.min(b);
-                }
-            }
-        }
-        // 成分は最初の要素の順に番号を付ける。
-        let mut slots: HashMap<usize, usize> = HashMap::new();
-        let mut boxes: Vec<([f64; 3], [f64; 3], usize)> = Vec::new();
-        for (e, cell) in self.cells.iter().enumerate() {
-            if !mask[e] {
-                continue;
-            }
-            let r = root(&mut parent, e);
-            let next = boxes.len();
-            let slot = *slots.entry(r).or_insert(next);
-            if slot == next {
-                boxes.push(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], 0));
-            }
-            let low = self.point(cell.0.map(|v| v as f64));
-            let high = self.point(cell.0.map(|v| (v + cell.1) as f64));
-            let entry = &mut boxes[slot];
-            for axis in 0..3 {
-                entry.0[axis] = entry.0[axis].min(low[axis]);
-                entry.1[axis] = entry.1[axis].max(high[axis]);
-            }
-            entry.2 += 1;
-        }
+        let boxes = self.boxes.components(mask);
         let total = boxes.len();
         let mut order: Vec<usize> = (0..total).collect();
         order.sort_by(|a, b| boxes[*b].2.cmp(&boxes[*a].2).then(a.cmp(b)));
@@ -783,6 +939,16 @@ impl Layout {
             .collect();
         (locations, total)
     }
+
+    /// 八分木の節点なら、その格子座標。
+    fn lattice(&self, point: [f64; 3]) -> Option<[i64; 3]> {
+        let lattice: [f64; 3] =
+            std::array::from_fn(|axis| (point[axis] - self.origin[axis]) / self.unit);
+        lattice
+            .iter()
+            .all(|v| (v - v.round()).abs() < 1e-6)
+            .then(|| lattice.map(|v| v.round() as i64))
+    }
 }
 
 /// 値の範囲の表記。`(最小, 最大)`に`factor`を掛け、単位mmを付ける。
@@ -794,128 +960,70 @@ fn range_label((low, high): (f64, f64), factor: f64) -> String {
     }
 }
 
-/// 面の法線の軸に対する面内の2軸。
-fn face_axes(axis: usize) -> [usize; 2] {
-    match axis {
-        0 => [1, 2],
-        1 => [0, 2],
-        _ => [0, 1],
-    }
-}
-
-/// 6面の、1/4ずつの位置。(法線の軸, 正の側か, 1/4の位置)。
-fn face_probes() -> impl Iterator<Item = (usize, bool, usize)> {
-    (0..3).flat_map(|axis| {
-        [false, true]
-            .into_iter()
-            .flat_map(move |positive| (0..4).map(move |quarter| (axis, positive, quarter)))
-    })
-}
-
-/// cellの面の1/4の中心から、面の外へわずかに出た点。格子座標の4倍で表す。
-fn probe(cell: &Cell, axis: usize, positive: bool, quarter: usize) -> [i64; 3] {
+/// 面の4隅の、要素内の隅の番号 (`CORNERS`の位置)。kのビット0とビット1は面内の2軸の側。
+fn face_corner(axis: usize, positive: bool, k: usize) -> usize {
     let [a, b] = face_axes(axis);
-    let (at, size) = *cell;
-    let mut point = [0i64; 3];
-    point[axis] = if positive {
-        4 * (at[axis] + size) + 1
+    let mut offset = [0usize; 3];
+    offset[axis] = usize::from(positive);
+    offset[a] = k & 1;
+    offset[b] = (k >> 1) & 1;
+    CORNERS.iter().position(|c| *c == offset).expect("a corner")
+}
+
+fn patch_area(patch: &Patch) -> f64 {
+    (patch.rect[0][1] - patch.rect[0][0]) * (patch.rect[1][1] - patch.rect[1][0])
+}
+
+fn patch_centre(layout: &Layout, patch: &Patch) -> [f64; 3] {
+    let block = &layout.boxes.blocks[patch.element];
+    let [a, b] = face_axes(patch.axis);
+    let mut point = [0.0; 3];
+    point[patch.axis] = if patch.positive {
+        block.high[patch.axis]
     } else {
-        4 * at[axis] - 1
+        block.low[patch.axis]
     };
-    point[a] = 4 * at[a] + size * (2 * (quarter & 1) as i64 + 1);
-    point[b] = 4 * at[b] + size * (2 * ((quarter >> 1) & 1) as i64 + 1);
+    point[a] = (patch.rect[0][0] + patch.rect[0][1]) / 2.0;
+    point[b] = (patch.rect[1][0] + patch.rect[1][1]) / 2.0;
     point
 }
 
-/// 露出した面。要素の面全体か、隣の小さいcellに一部を覆われた面の1/4。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Patch {
-    element: usize,
-    axis: usize,
-    positive: bool,
-    /// 面内の2軸の側 (ビット0とビット1) で表した1/4の位置。面全体ではNone。
-    quarter: Option<usize>,
-}
-
-impl Patch {
-    /// 面の4隅の、要素内の隅の番号 (`CORNERS`の位置)。kのビット0とビット1は面内の2軸の側。
-    fn corner(&self, k: usize) -> usize {
-        let [a, b] = face_axes(self.axis);
-        let mut offset = [0usize; 3];
-        offset[self.axis] = usize::from(self.positive);
-        offset[a] = k & 1;
-        offset[b] = (k >> 1) & 1;
-        CORNERS.iter().position(|c| *c == offset).expect("a corner")
-    }
-
-    /// 面の4隅への一様な分布の配分 (合計1) と、隅が面の範囲に含まれるか。隅の番号は要素内の番号。
-    /// 双一次の形状関数の面の範囲での積分を、範囲の面積で割った値である。
-    fn shares(&self) -> [(usize, f64, bool); 4] {
-        std::array::from_fn(|k| match self.quarter {
-            None => (self.corner(k), 0.25, true),
-            Some(q) => {
-                let side = |bit: usize| {
-                    if (k >> bit) & 1 == (q >> bit) & 1 {
-                        0.75
-                    } else {
-                        0.25
-                    }
-                };
-                (self.corner(k), side(0) * side(1), k == q)
+/// 面の4隅への一様な分布の配分 (合計1) と、隅が面の範囲に含まれるか。隅の番号は要素内の番号。
+/// 双一次の形状関数の面の範囲での積分を、範囲の面積で割った値である。
+fn patch_shares(layout: &Layout, patch: &Patch) -> [(usize, f64, bool); 4] {
+    let block = &layout.boxes.blocks[patch.element];
+    let [a, b] = face_axes(patch.axis);
+    // 面内の軸ごとの、形状関数 (1-s, s) の範囲での平均。
+    let mean = |k: usize, range: [f64; 2]| -> [f64; 2] {
+        let length = block.high[k] - block.low[k];
+        let s0 = (range[0] - block.low[k]) / length;
+        let s1 = (range[1] - block.low[k]) / length;
+        let upper = (s0 + s1) / 2.0;
+        [1.0 - upper, upper]
+    };
+    let ma = mean(a, patch.rect[0]);
+    let mb = mean(b, patch.rect[1]);
+    let tolerance = 1e-9 * (block.high[a] - block.low[a]);
+    std::array::from_fn(|k| {
+        let corner = face_corner(patch.axis, patch.positive, k);
+        let (sa, sb) = (k & 1, (k >> 1) & 1);
+        let position = |axis: usize, side: usize| {
+            if side == 1 {
+                block.high[axis]
+            } else {
+                block.low[axis]
             }
-        })
-    }
-
-    fn area(&self, layout: &Layout) -> f64 {
-        let size = layout.size_mm(self.element);
-        if self.quarter.is_some() {
-            size * size / 4.0
-        } else {
-            size * size
-        }
-    }
-
-    fn centre(&self, layout: &Layout) -> [f64; 3] {
-        let size = layout.size_mm(self.element);
-        let mut point = layout.centre(self.element);
-        point[self.axis] += if self.positive { 0.5 } else { -0.5 } * size;
-        if let Some(q) = self.quarter {
-            let [a, b] = face_axes(self.axis);
-            point[a] += ((q & 1) as f64 - 0.5) * size / 2.0;
-            point[b] += (((q >> 1) & 1) as f64 - 0.5) * size / 2.0;
-        }
-        point
-    }
-}
-
-/// 材料のcellに覆われていない面。
-fn exposed(layout: &Layout, locator: &Locator) -> Vec<Patch> {
-    let mut patches = Vec::new();
-    for (element, cell) in layout.cells.iter().enumerate() {
-        for axis in 0..3 {
-            for positive in [false, true] {
-                let open: Vec<usize> = (0..4)
-                    .filter(|quarter| {
-                        locator
-                            .find(&layout.cells, probe(cell, axis, positive, *quarter), 4)
-                            .is_none()
-                    })
-                    .collect();
-                let patch = |quarter| Patch {
-                    element,
-                    axis,
-                    positive,
-                    quarter,
-                };
-                if open.len() == 4 {
-                    patches.push(patch(None));
-                } else {
-                    patches.extend(open.into_iter().map(|q| patch(Some(q))));
-                }
-            }
-        }
-    }
-    patches
+        };
+        let within = |axis: usize, side: usize, range: [f64; 2]| {
+            let p = position(axis, side);
+            p >= range[0] - tolerance && p <= range[1] + tolerance
+        };
+        (
+            corner,
+            ma[sa] * mb[sb],
+            within(a, sa, patch.rect[0]) && within(b, sb, patch.rect[1]),
+        )
+    })
 }
 
 /// 格子を作るときに、少なくとも指定の段まで分割する点。点を閉じた範囲に含むcellを分割する。
@@ -964,100 +1072,335 @@ impl Pins {
 
 /// 一辺`size` (格子座標) のcellの段。
 fn level_of(size: i64) -> u32 {
-    ((1i64 << MAX_REFINEMENT) / size).trailing_zeros()
+    ((1i64 << MAX_REFINEMENT) / size.max(1)).trailing_zeros()
 }
 
-/// 解析の格子を作る。基準の格子のcellを`refinement`と`pins`の段まで分割し、中心が部品に
-/// 含まれる葉を要素とする。分割しない基準のcellは、従来の格子と同じく
-/// `Grid::rasterize_midpoint`で判定する。
+/// 面内のcell (四分木の葉の最小の隅) ごとの、壁の区間 (厚さの軸の両端、mm)。
+type Runs = HashMap<[i64; 3], Vec<(f64, f64)>>;
+
+/// 軸ごとの壁の面内の四分木と、面内のcellごとの壁の区間。
+struct Walls {
+    trees: [Option<Tree>; 3],
+    runs: [Runs; 3],
+}
+
+impl Walls {
+    /// 格子座標を2倍した点 (`point2`、実座標`value`) を閉じた範囲に含む壁の要素があるか。
+    fn contains(&self, point2: [i64; 3], value: [f64; 3]) -> bool {
+        (0..3).any(|axis| {
+            let Some(tree) = &self.trees[axis] else {
+                return false;
+            };
+            let Some(leaf) = tree.leaf(point2, 2) else {
+                return false;
+            };
+            self.runs[axis].get(&leaf.0).is_some_and(|runs| {
+                // 中心が壁の面に乗るcellも、半分が壁と重なるため除く。
+                runs.iter()
+                    .any(|(low, high)| value[axis] >= low - 1e-9 && value[axis] <= high + 1e-9)
+            })
+        })
+    }
+
+    /// 八分木のcellのうち、壁の区間に一部だけ覆われ、面内でより小さい壁の要素に接するものを
+    /// その大きさまで分ける段。`low`と`high`はcellの範囲 (mm)。
+    fn depth(&self, cell: &Cell, low: [f64; 3], high: [f64; 3]) -> u32 {
+        let mut need = 0;
+        for axis in 0..3 {
+            let Some(tree) = &self.trees[axis] else {
+                continue;
+            };
+            let [b, c] = face_axes(axis);
+            // cellの面内の正方形に含まれる四分木の葉。
+            let mut stack = vec![(cell.0, cell.1)];
+            let mut leaves: Vec<Cell> = Vec::new();
+            while let Some((at, size)) = stack.pop() {
+                let mut centre2: [i64; 3] = std::array::from_fn(|k| 2 * at[k] + size);
+                centre2[axis] = 0;
+                let Some(leaf) = tree.leaf(centre2, 2) else {
+                    continue;
+                };
+                if leaf.1 >= size || size == 1 {
+                    leaves.push(leaf);
+                    continue;
+                }
+                let half = size / 2;
+                for k in 0..4 {
+                    let mut child = at;
+                    child[b] += (k & 1) as i64 * half;
+                    child[c] += ((k >> 1) & 1) as i64 * half;
+                    stack.push((child, half));
+                }
+            }
+            if leaves.iter().all(|leaf| leaf.1 >= cell.1) {
+                continue;
+            }
+            let covered = |leaf: &Cell| {
+                self.runs[axis]
+                    .get(&leaf.0)
+                    .is_some_and(|runs| runs.iter().any(|(l, h)| *l < high[axis] && *h > low[axis]))
+            };
+            let touched = leaves.iter().filter(|leaf| covered(leaf)).count();
+            if touched > 0 && touched < leaves.len() {
+                let smallest = leaves.iter().map(|leaf| leaf.1).min().unwrap_or(cell.1);
+                need = need.max(level_of(smallest));
+            }
+        }
+        need
+    }
+}
+
+/// 解析の格子を作る。
+///
+/// 壁は軸ごとに面内の四分木の葉を面とし、葉の中心を通る直線上の壁の区間を厚さとする要素で
+/// 表す。壁でない材料は、基準の格子のcellを`refinement`と`pins`の段まで分割した八分木の葉の
+/// うち、中心が部品に含まれ、壁の要素に含まれないものとする。分割しない基準のcellは、従来の
+/// 格子と同じく`Grid::rasterize_midpoint`で判定する。壁の区間に一部だけ覆われる八分木のcellは、
+/// 面内で隣の壁の要素の大きさまで分け、壁の要素と重ならないようにする。
 fn mesh(
     part: &Part,
     pitch: f64,
     refinement: Option<&Refinement>,
     pins: &Pins,
     limit: usize,
-) -> Result<(Layout, Geometry, Locator), Unsolved> {
+) -> Result<Layout, Unsolved> {
     let grid = Grid::rasterize_midpoint(part, pitch)
         .map_err(|reason| format!("{reason} at grid {pitch} mm"))?;
     let base = 1i64 << MAX_REFINEMENT;
     let unit = pitch / base as f64;
     let origin = grid.origin.map(|v| v - pitch / 2.0);
+    let coordinate = |axis: usize, lattice: i64| origin[axis] + lattice as f64 * unit;
     let point = |lattice: [i64; 3]| -> [f64; 3] {
-        std::array::from_fn(|axis| origin[axis] + lattice[axis] as f64 * unit)
+        std::array::from_fn(|axis| coordinate(axis, lattice[axis]))
     };
+    let too_many =
+        |count: usize| format!("local refinement needs more than {count} cells at grid {pitch} mm");
+    let mut blocks: Vec<(Block, f64)> = Vec::new();
+    // 壁の要素の厚さの軸。`blocks`の先頭の壁の要素と同じ順。
+    let mut wall_axes: Vec<usize> = Vec::new();
+    let mut walls = Walls {
+        trees: [None, None, None],
+        runs: std::array::from_fn(|_| HashMap::new()),
+    };
+    if let Some(refinement) = refinement {
+        for axis in 0..3 {
+            if refinement.columns[axis].iter().all(|v| *v == 0) {
+                continue;
+            }
+            let mut size = grid.size;
+            size[axis] = 1;
+            let depth = |cell: &Cell| {
+                let mut high = cell.0.map(|v| v + cell.1);
+                high[axis] = 0;
+                refinement
+                    .wall_depth(axis, point(cell.0), point(high))
+                    .unwrap_or(0)
+            };
+            let tree = Tree::planar(size, base, axis, depth, MAX_LEAVES).map_err(too_many)?;
+            let [b, c] = face_axes(axis);
+            let mut any = false;
+            for leaf in tree.all_leaves() {
+                let mut high = leaf.0.map(|v| v + leaf.1);
+                high[axis] = 0;
+                let (low_mm, high_mm) = (point(leaf.0), point(high));
+                if refinement.wall_depth(axis, low_mm, high_mm).is_none() {
+                    continue;
+                }
+                let mut centre = [0.0; 3];
+                centre[b] = (low_mm[b] + high_mm[b]) / 2.0;
+                centre[c] = (low_mm[c] + high_mm[c]) / 2.0;
+                let runs = refinement.wall_runs(part, axis, centre);
+                if runs.is_empty() {
+                    continue;
+                }
+                let side = leaf.1 as f64 * unit;
+                for (f0, f1) in &runs {
+                    let mut low = low_mm;
+                    let mut top = high_mm;
+                    low[axis] = *f0;
+                    top[axis] = *f1;
+                    blocks.push((
+                        Block {
+                            low,
+                            high: top,
+                            rank: Rank(1, f1 - f0, side),
+                        },
+                        side,
+                    ));
+                    wall_axes.push(axis);
+                }
+                walls.runs[axis].insert(leaf.0, runs);
+                any = true;
+            }
+            if any {
+                walls.trees[axis] = Some(tree);
+            }
+        }
+    }
+    let wall_count = blocks.len();
     let depth = |cell: &Cell| {
-        let required = refinement.map_or(0, |r| {
-            r.depth(point(cell.0), point(cell.0.map(|v| v + cell.1)))
-        });
-        required.max(pins.depth(cell))
+        let low = point(cell.0);
+        let high = point(cell.0.map(|v| v + cell.1));
+        let required = refinement.map_or(0, |r| r.depth(low, high));
+        required
+            .max(pins.depth(cell))
+            .max(walls.depth(cell, low, high))
     };
-    let tree = Tree::new(grid.size, base, depth, MAX_LEAVES.max(8 * limit)).map_err(|count| {
-        format!("local refinement needs more than {count} cells at grid {pitch} mm")
-    })?;
-    let [nx, ny, nz] = grid.size;
-    let mut cells: Vec<Cell> = Vec::new();
-    for z in 0..nz {
-        for y in 0..ny {
-            for x in 0..nx {
-                let index = [x, y, z].map(|v| v as i64);
-                if tree.is_whole(index) && grid.occupied[grid.index(x, y, z)] {
-                    cells.push((index.map(|v| v * base), base));
+    let tree = Tree::new(grid.size, base, depth, MAX_LEAVES.max(8 * limit)).map_err(too_many)?;
+    for (at, size) in tree.all_leaves() {
+        let centre2: [i64; 3] = std::array::from_fn(|axis| 2 * at[axis] + size);
+        let centre: [f64; 3] =
+            std::array::from_fn(|axis| origin[axis] + centre2[axis] as f64 * unit / 2.0);
+        let material = if size == base {
+            let index = at.map(|v| (v / base) as usize);
+            grid.occupied[grid.index(index[0], index[1], index[2])]
+        } else {
+            part_contains(part, centre)
+        };
+        if !material || walls.contains(centre2, centre) {
+            continue;
+        }
+        let side = size as f64 * unit;
+        blocks.push((
+            Block {
+                low: point(at),
+                high: point(at.map(|v| v + size)),
+                rank: Rank(0, 0.0, side),
+            },
+            side,
+        ));
+    }
+    let mut blocks = split_at_walls(blocks, &wall_axes, pitch);
+    if blocks.len() > limit {
+        return Err(format!(
+            "local refinement needs {} cells at grid {pitch} mm, above the limit of {limit}",
+            blocks.len()
+        ));
+    }
+    if blocks.is_empty() {
+        return Err(format!("the part has no material at grid {pitch} mm"));
+    }
+    // 要素の順は格子の葉の順に依らず、位置で決める。
+    blocks.sort_by(|(a, _), (b, _)| {
+        (0..3)
+            .rev()
+            .map(|axis| a.low[axis].total_cmp(&b.low[axis]))
+            .chain(
+                (0..3)
+                    .rev()
+                    .map(|axis| a.high[axis].total_cmp(&b.high[axis])),
+            )
+            .find(|o| o.is_ne())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let (blocks, pitches): (Vec<Block>, Vec<f64>) = blocks.into_iter().unzip();
+    Ok(Layout {
+        boxes: BoxMesh::new(blocks, 1e-6 * unit, pitch),
+        pitch: pitches,
+        walls: wall_count,
+        origin,
+        unit,
+    })
+}
+
+/// 壁の要素の側面に接する八分木のcellを、壁の面 (厚さの軸の両端) の平面で分ける。
+///
+/// 壁の面が格子の線に揃わないと、壁の隅は隣のcellの面の内側に、cellの節点は壁の側面の内側に
+/// 乗り、互いに従属する。拘束は節点で場を一致させるが、cellの面を壁の厚さの範囲で1次式に
+/// 縛り、粗い格子ほど硬くなる。cellを壁の面で分けると壁の隅はcellの隅となり、つなぎ目の場は
+/// 一致する。分けたcellは直方体であり、面内の一辺は元のcellのままとする。cellの一辺の5%に
+/// 満たない端は分けない。`blocks`は先頭に壁の要素を`axes`の数だけ持つ。
+fn split_at_walls(blocks: Vec<(Block, f64)>, axes: &[usize], bucket: f64) -> Vec<(Block, f64)> {
+    let walls = axes.len();
+    let tolerance = 1e-9 * bucket;
+    let key = |v: f64| (v / bucket).floor() as i64;
+    let mut index: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+    for (k, (wall, _)) in blocks[..walls].iter().enumerate() {
+        let low = wall.low.map(key);
+        let high = wall.high.map(key);
+        for z in low[2]..=high[2] {
+            for y in low[1]..=high[1] {
+                for x in low[0]..=high[0] {
+                    index.entry([x, y, z]).or_default().push(k);
                 }
             }
         }
     }
-    for cell in tree.refined_leaves() {
-        let centre: [f64; 3] = std::array::from_fn(|axis| {
-            origin[axis] + (cell.0[axis] as f64 + cell.1 as f64 / 2.0) * unit
+    let mut out = blocks[..walls].to_vec();
+    let mut nearby: Vec<usize> = Vec::new();
+    for (block, side) in &blocks[walls..] {
+        nearby.clear();
+        let low = block.low.map(|v| key(v - tolerance));
+        let high = block.high.map(|v| key(v + tolerance));
+        for z in low[2]..=high[2] {
+            for y in low[1]..=high[1] {
+                for x in low[0]..=high[0] {
+                    if let Some(list) = index.get(&[x, y, z]) {
+                        nearby.extend(list);
+                    }
+                }
+            }
+        }
+        nearby.sort_unstable();
+        nearby.dedup();
+        let mut cuts: [Vec<f64>; 3] = std::array::from_fn(|_| Vec::new());
+        for &w in &nearby {
+            let (wall, a) = (&blocks[w].0, axes[w]);
+            // 厚さの軸以外の軸で面が接し、残りの2軸で正の幅で重なる。
+            let touching = (0..3).filter(|q| *q != a).any(|q| {
+                let face = (block.high[q] - wall.low[q]).abs() <= tolerance
+                    || (block.low[q] - wall.high[q]).abs() <= tolerance;
+                face && (0..3).filter(|r| *r != q).all(|r| {
+                    block.high[r].min(wall.high[r]) - block.low[r].max(wall.low[r]) > tolerance
+                })
+            });
+            if !touching {
+                continue;
+            }
+            let length = block.high[a] - block.low[a];
+            for f in [wall.low[a], wall.high[a]] {
+                if f - block.low[a] > 0.05 * length && block.high[a] - f > 0.05 * length {
+                    cuts[a].push(f);
+                }
+            }
+        }
+        if cuts.iter().all(Vec::is_empty) {
+            out.push((*block, *side));
+            continue;
+        }
+        let bounds: [Vec<f64>; 3] = std::array::from_fn(|axis| {
+            let mut values = cuts[axis].clone();
+            values.sort_by(f64::total_cmp);
+            values.dedup_by(|a, b| (*a - *b).abs() <= tolerance);
+            let mut edges = vec![block.low[axis]];
+            edges.extend(values);
+            edges.push(block.high[axis]);
+            edges
         });
-        if part_contains(part, centre) {
-            cells.push(cell);
+        for z in bounds[2].windows(2) {
+            for y in bounds[1].windows(2) {
+                for x in bounds[0].windows(2) {
+                    out.push((
+                        Block {
+                            low: [x[0], y[0], z[0]],
+                            high: [x[1], y[1], z[1]],
+                            rank: block.rank,
+                        },
+                        *side,
+                    ));
+                }
+            }
         }
     }
-    if cells.len() > limit {
-        return Err(format!(
-            "local refinement needs {} cells at grid {pitch} mm, above the limit of {limit}",
-            cells.len()
-        ));
-    }
-    cells.sort_unstable_by_key(|cell| [cell.0[2], cell.0[1], cell.0[0]]);
-    let mut positions: Vec<[i64; 3]> = cells
-        .iter()
-        .flat_map(|cell| (0..8).map(move |a| corner(cell, a)))
-        .collect();
-    positions.sort_unstable_by_key(|p| [p[2], p[1], p[0]]);
-    positions.dedup();
-    let index: HashMap<[i64; 3], usize> =
-        positions.iter().enumerate().map(|(k, p)| (*p, k)).collect();
-    let elements: Vec<[usize; 8]> = cells
-        .iter()
-        .map(|cell| std::array::from_fn(|a| index[&corner(cell, a)]))
-        .collect();
-    let locator = Locator::new(&cells);
-    let constraints = if tree.refined() {
-        constraints(&positions, &cells, &elements, &locator)
-    } else {
-        Constraints::none(positions.len())
-    };
-    let layout = Layout {
-        origin,
-        unit,
-        cells: cells.clone(),
-    };
-    let geometry = Geometry {
-        positions,
-        cells,
-        elements,
-        constraints,
-    };
-    Ok((layout, geometry, locator))
+    out
 }
 
 /// 節点を共有する要素の連結成分のうち、`anchored`の節点を1つも含まないものがあるか。
 /// そのような成分は剛体変位や温度が定まらず、方程式が特異になる。従属する節点は主節点と
 /// つながる。
-fn floating(geometry: &Geometry, anchored: impl Fn(usize) -> bool) -> bool {
-    let mut parent: Vec<usize> = (0..geometry.positions.len()).collect();
+fn floating(layout: &Layout, anchored: impl Fn(usize) -> bool) -> bool {
+    let boxes = &layout.boxes;
+    let mut parent: Vec<usize> = (0..boxes.positions.len()).collect();
     fn root(parent: &mut [usize], mut node: usize) -> usize {
         while parent[node] != node {
             parent[node] = parent[parent[node]];
@@ -1069,23 +1412,22 @@ fn floating(geometry: &Geometry, anchored: impl Fn(usize) -> bool) -> bool {
         let (ra, rb) = (root(parent, a), root(parent, b));
         parent[rb] = ra;
     };
-    for element in &geometry.elements {
+    for element in &boxes.elements {
         for node in &element[1..] {
             join(&mut parent, element[0], *node);
         }
     }
-    for node in 0..geometry.positions.len() {
-        for (master, _) in geometry.constraints.masters(node) {
+    for node in 0..boxes.positions.len() {
+        for (master, _) in boxes.constraints.masters(node) {
             join(&mut parent, node, *master);
         }
     }
     let mut held = vec![false; parent.len()];
-    for node in (0..parent.len()).filter(|n| !geometry.constraints.is_dependent(*n) && anchored(*n))
-    {
+    for node in (0..parent.len()).filter(|n| !boxes.constraints.is_dependent(*n) && anchored(*n)) {
         let r = root(&mut parent, node);
         held[r] = true;
     }
-    geometry.elements.iter().any(|element| {
+    boxes.elements.iter().any(|element| {
         let r = root(&mut parent, element[0]);
         !held[r]
     })
@@ -1179,21 +1521,22 @@ fn region_patches(
     patches
         .iter()
         .copied()
-        .filter(|patch| predicate(patch.centre(layout)))
+        .filter(|patch| predicate(patch_centre(layout, patch)))
         .collect()
 }
 
 /// 領域の合計を1とした主節点ごとの割合。面ごとに面積に比例して配り、面の中では双一次の
 /// 形状関数の積分で4隅へ配る。一様な表面荷重 (熱流束) を節点へ配ったものに当たり、節点へ
 /// 等分するのと違って縁と角の節点へ荷重が集中しない。従属する隅の分は主節点へ配る。
-fn surface_shares(layout: &Layout, geometry: &Geometry, patches: &[Patch]) -> Vec<(usize, f64)> {
-    let total: f64 = patches.iter().map(|p| p.area(layout)).sum();
+fn surface_shares(layout: &Layout, patches: &[Patch]) -> Vec<(usize, f64)> {
+    let boxes = &layout.boxes;
+    let total: f64 = patches.iter().map(patch_area).sum();
     let mut out = Vec::new();
     for patch in patches {
-        let fraction = patch.area(layout) / total;
-        for (corner, share, _) in patch.shares() {
-            let node = geometry.elements[patch.element][corner];
-            for (master, weight) in geometry.constraints.expand(node) {
+        let fraction = patch_area(patch) / total;
+        for (corner, share, _) in patch_shares(layout, patch) {
+            let node = boxes.elements[patch.element][corner];
+            for (master, weight) in boxes.constraints.expand(node) {
                 out.push((master, fraction * share * weight));
             }
         }
@@ -1201,22 +1544,20 @@ fn surface_shares(layout: &Layout, geometry: &Geometry, patches: &[Patch]) -> Ve
     out
 }
 
-/// 面の範囲に含まれる隅の主節点。拘束や固定温度を与える節点である。従属する隅は主節点で
-/// 値が決まるため除く。
-fn patch_nodes<'a>(geometry: &'a Geometry, patch: &Patch) -> impl Iterator<Item = usize> + 'a {
-    let element = geometry.elements[patch.element];
-    patch
-        .shares()
+/// 面の範囲に含まれる隅。拘束や固定温度を与える節点である。
+fn patch_nodes(layout: &Layout, patch: &Patch) -> Vec<usize> {
+    let element = layout.boxes.elements[patch.element];
+    patch_shares(layout, patch)
         .into_iter()
         .filter(|(_, _, inside)| *inside)
-        .map(move |(corner, _, _)| element[corner])
-        .filter(|node| !geometry.constraints.is_dependent(*node))
+        .map(|(corner, _, _)| element[corner])
+        .collect()
 }
 
-/// 拘束と荷重の要素から、各軸に`factor`·(要素の一辺)以内に中心がある要素。
+/// 拘束と荷重の要素から、各軸に中心の距離が`factor`·(要素の面内の一辺)以内の要素。
 fn near_boundary(layout: &Layout, boundary: &[bool], factor: f64) -> Vec<bool> {
-    let count = layout.cells.len();
-    let reach: Vec<f64> = (0..count).map(|e| factor * layout.size_mm(e)).collect();
+    let count = layout.pitch.len();
+    let reach: Vec<f64> = layout.pitch.iter().map(|s| factor * s).collect();
     let bucket = reach.iter().copied().fold(0.0, f64::max);
     if bucket <= 0.0 {
         return boundary.to_vec();
@@ -1246,6 +1587,268 @@ fn near_boundary(layout: &Layout, boundary: &[bool], factor: f64) -> Vec<bool> {
             })
         })
         .collect()
+}
+
+/// 要素の行列の表。直方体の辺の長さが同じ要素は行列を共有する。
+struct Kinds<T> {
+    table: Vec<T>,
+    lookup: HashMap<[i64; 3], usize>,
+    /// 辺の長さを同じとみなす間隔。単位はmm。
+    quantum: f64,
+}
+
+impl<T> Kinds<T> {
+    fn new(quantum: f64) -> Self {
+        Self {
+            table: Vec::new(),
+            lookup: HashMap::new(),
+            quantum,
+        }
+    }
+
+    fn index(&mut self, size: [f64; 3], make: impl FnOnce([f64; 3]) -> T) -> usize {
+        let key = size.map(|v| (v / self.quantum).round() as i64);
+        if let Some(index) = self.lookup.get(&key) {
+            return *index;
+        }
+        self.table.push(make(size));
+        self.lookup.insert(key, self.table.len() - 1);
+        self.table.len() - 1
+    }
+}
+
+/// 組み立てる連立方程式。値は節点ごとに`dofs`成分を並べる。
+struct System<'a> {
+    layout: &'a Layout,
+    dofs: usize,
+    /// 要素ごとの行列 ((8·dofs)²、行優先) の番号と、行列の表。
+    kinds: Vec<usize>,
+    matrices: Vec<Vec<f64>>,
+    /// 値を与える成分 (従属しない節点のみ) と、その値。他の成分の値は初期値とする。
+    fixed: Vec<bool>,
+    values: Vec<f64>,
+    /// 右辺と、対角へ加える値 (対流の膜係数)。いずれも主節点に配ってある。
+    rhs: Vec<f64>,
+    film: Vec<f64>,
+}
+
+impl System<'_> {
+    /// 解き、節点ごとの値と共役勾配法の反復回数を返す。従属する節点の値は主節点から補間する。
+    fn solve(mut self, pitch: f64) -> Result<(Vec<f64>, usize), Unsolved> {
+        let boxes = &self.layout.boxes;
+        let d = self.dofs;
+        let nodes = boxes.positions.len();
+        let constraints = &boxes.constraints;
+        // 未知数の番号。節点ごとにまとめる。
+        let mut unknown = vec![usize::MAX; nodes * d];
+        let mut groups = vec![0usize];
+        let mut count = 0;
+        for node in (0..nodes).filter(|n| !constraints.is_dependent(*n)) {
+            for c in 0..d {
+                if !self.fixed[node * d + c] {
+                    unknown[node * d + c] = count;
+                    count += 1;
+                }
+            }
+            if count > *groups.last().expect("non-empty") {
+                groups.push(count);
+            }
+        }
+        if count > MAX_UNKNOWNS {
+            return Err(format!(
+                "the equations have {count} unknowns at grid {pitch} mm, above the limit of {MAX_UNKNOWNS}"
+            ));
+        }
+        if count == 0 {
+            constraints.fill(d, &mut self.values);
+            return Ok((self.values, 0));
+        }
+        // 要素ごとの、隅を展開した (主節点, 重み)。
+        let expansions: Vec<[Vec<(usize, f64)>; 8]> = boxes
+            .elements
+            .iter()
+            .map(|element| std::array::from_fn(|a| constraints.expand(element[a])))
+            .collect();
+        // 主節点の隣接。
+        let mut neighbours: Vec<Vec<u32>> = vec![Vec::new(); nodes];
+        let mut masters: Vec<usize> = Vec::new();
+        for expansion in &expansions {
+            masters.clear();
+            masters.extend(expansion.iter().flatten().map(|(m, _)| *m));
+            masters.sort_unstable();
+            masters.dedup();
+            for &m in &masters {
+                neighbours[m].extend(masters.iter().map(|n| *n as u32));
+            }
+        }
+        for list in &mut neighbours {
+            list.sort_unstable();
+            list.dedup();
+        }
+        // 行ごとの列の並び。隣接する節点の順に、その未知数を並べる。
+        let fixed = &self.fixed;
+        let free = |node: usize| (0..d).filter(|c| !fixed[node * d + c]).count();
+        let mut offsets: Vec<Vec<u32>> = Vec::with_capacity(nodes);
+        for list in &neighbours {
+            let mut total = 0u32;
+            offsets.push(
+                list.iter()
+                    .map(|n| {
+                        let at = total;
+                        total += free(*n as usize) as u32;
+                        at
+                    })
+                    .collect(),
+            );
+        }
+        let mut start = vec![0usize; count + 1];
+        for node in 0..nodes {
+            let length: usize = neighbours[node].iter().map(|n| free(*n as usize)).sum();
+            for c in 0..d {
+                let row = unknown[node * d + c];
+                if row != usize::MAX {
+                    start[row + 1] = length;
+                }
+            }
+        }
+        for k in 0..count {
+            start[k + 1] += start[k];
+        }
+        let mut index = vec![0u32; start[count]];
+        for node in 0..nodes {
+            for c in 0..d {
+                let row = unknown[node * d + c];
+                if row == usize::MAX {
+                    continue;
+                }
+                let mut at = start[row];
+                for n in &neighbours[node] {
+                    for c2 in 0..d {
+                        let col = unknown[*n as usize * d + c2];
+                        if col != usize::MAX {
+                            index[at] = col as u32;
+                            at += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // 列の並びは節点の番号の順で、未知数の番号も節点の順なので昇順である。
+        let mut value = vec![0.0; index.len()];
+        let mut rhs = vec![0.0; count];
+        let size = 8 * d;
+        for (e, expansion) in expansions.iter().enumerate() {
+            let matrix = &self.matrices[self.kinds[e]];
+            for i in 0..size {
+                let (a, c1) = (i / d, i % d);
+                for (m1, w1) in &expansion[a] {
+                    let row = unknown[m1 * d + c1];
+                    if row == usize::MAX {
+                        continue;
+                    }
+                    for j in 0..size {
+                        let k = matrix[i * size + j];
+                        if k == 0.0 {
+                            continue;
+                        }
+                        let (b, c2) = (j / d, j % d);
+                        for (m2, w2) in &expansion[b] {
+                            let v = w1 * w2 * k;
+                            let col = unknown[m2 * d + c2];
+                            if col == usize::MAX {
+                                rhs[row] -= v * self.values[m2 * d + c2];
+                                continue;
+                            }
+                            let slot = neighbours[*m1]
+                                .binary_search(&(*m2 as u32))
+                                .expect("neighbour");
+                            let before = (0..c2).filter(|c| !fixed[m2 * d + c]).count();
+                            let position = start[row] + offsets[*m1][slot] as usize + before;
+                            value[position] += v;
+                        }
+                    }
+                }
+            }
+        }
+        let mut initial = vec![0.0; count];
+        for node in 0..nodes {
+            for c in 0..d {
+                let row = unknown[node * d + c];
+                if row == usize::MAX {
+                    continue;
+                }
+                rhs[row] += self.rhs[node * d + c];
+                initial[row] = self.values[node * d + c];
+                if let Some(film) = self.film.get(node * d + c)
+                    && *film != 0.0
+                {
+                    let slot = index[start[row]..start[row + 1]]
+                        .binary_search(&(row as u32))
+                        .expect("diagonal");
+                    value[start[row] + slot] += film;
+                }
+            }
+        }
+        let matrix = Csr {
+            rows: count,
+            cols: count,
+            start,
+            index,
+            value,
+        };
+        // 零空間の基底。熱伝導では定数、弾性では剛体の並進と回転 (位置は重心から測る)。
+        let mut nullspace: Vec<Vec<f64>> = Vec::new();
+        if d == 1 {
+            nullspace.push(vec![1.0; count]);
+        } else {
+            let mut centre = [0.0; 3];
+            let mut weight = 0.0;
+            for node in (0..nodes).filter(|n| !constraints.is_dependent(*n)) {
+                for (sum, value) in centre.iter_mut().zip(boxes.positions[node]) {
+                    *sum += value;
+                }
+                weight += 1.0;
+            }
+            centre = centre.map(|v| v / weight);
+            for k in 0..6 {
+                let mut vector = vec![0.0; count];
+                for node in 0..nodes {
+                    let p: [f64; 3] =
+                        std::array::from_fn(|axis| boxes.positions[node][axis] - centre[axis]);
+                    let mode: [f64; 3] = match k {
+                        0 => [1.0, 0.0, 0.0],
+                        1 => [0.0, 1.0, 0.0],
+                        2 => [0.0, 0.0, 1.0],
+                        3 => [0.0, -p[2], p[1]],
+                        4 => [p[2], 0.0, -p[0]],
+                        _ => [-p[1], p[0], 0.0],
+                    };
+                    for c in 0..3 {
+                        let row = unknown[node * 3 + c];
+                        if row != usize::MAX {
+                            vector[row] = mode[c];
+                        }
+                    }
+                }
+                nullspace.push(vector);
+            }
+        }
+        let hierarchy = Hierarchy::new(matrix, groups, nullspace);
+        let mut x = initial;
+        let Some(iterations) = hierarchy.solve(&rhs, &mut x) else {
+            return Err(format!("the solver did not converge at grid {pitch} mm"));
+        };
+        for node in 0..nodes {
+            for c in 0..d {
+                let row = unknown[node * d + c];
+                if row != usize::MAX {
+                    self.values[node * d + c] = x[row];
+                }
+            }
+        }
+        constraints.fill(d, &mut self.values);
+        Ok((self.values, iterations))
+    }
 }
 
 /// 1つの格子での線形弾性の解。
@@ -1295,7 +1898,6 @@ type Unsolved = String;
 /// 拘束を与えた格子。
 struct Supported {
     layout: Layout,
-    geometry: Geometry,
     patches: Vec<Patch>,
     /// 拘束した自由度 (節点あたり3)。
     fixed: Vec<bool>,
@@ -1312,8 +1914,10 @@ const MAX_SUPPORT_ROUNDS: usize = 8;
 /// 格子を作り、拘束の面の節点を拘束する。
 ///
 /// 拘束の面に従属する節点が乗り、その主節点に拘束しないものがあると、節点は主節点の補間で
-/// 動き、面の拘束が辺や点の拘束になる。そのような節点が隅となるまで隣の大きいcellを分割して
-/// 格子を作り直す。主節点がすべて拘束された従属する節点は、補間した値も0である。
+/// 動き、面の拘束が辺や点の拘束になる。そのような節点が八分木の節点なら、隣の大きいcellを
+/// 分割して格子を作り直す。主節点がすべて拘束された従属する節点は、補間した値も0である。
+/// 分割しても従属が残る節点 (壁の要素の側面に乗る八分木の節点など) と八分木の節点でない
+/// 節点は、主節点の補間で動くままとする。主節点を拘束すると、拘束が面の外の節点へ広がる。
 fn supported_mesh(
     model: &Model,
     part: &Part,
@@ -1323,51 +1927,57 @@ fn supported_mesh(
     reach: f64,
 ) -> Result<Supported, Unsolved> {
     let mut pins = Pins::default();
+    // 分割を試みた八分木の節点。
+    let mut tried: HashSet<[i64; 3]> = HashSet::new();
     let mut rounds = 0;
     loop {
-        let (layout, geometry, locator) = mesh(part, pitch, refinement, &pins, MAX_ELEMENTS)?;
-        let patches = exposed(&layout, &locator);
-        let mut fixed = vec![false; 3 * geometry.positions.len()];
-        // 拘束と荷重の面を持つ要素。応力の判定から除く近傍の起点である。
-        let mut boundary = vec![false; layout.cells.len()];
+        let layout = mesh(part, pitch, refinement, &pins, MAX_ELEMENTS)?;
+        let boxes = &layout.boxes;
+        let patches = boxes.exposed();
+        let mut fixed = vec![false; 3 * boxes.positions.len()];
+        let mut boundary = vec![false; boxes.blocks.len()];
         // 拘束の面に乗る従属する節点と、それを隅とする要素の一辺。
         let mut dependent = Vec::new();
         for region in &case.supports {
             let selected = region_patches(&layout, model, part, region, &patches, reach);
-            if selected.is_empty() {
-                return Err(format!(
-                    "support {region:?} covers no surface at grid {pitch} mm"
-                ));
-            }
+            let mut held = 0;
             for patch in &selected {
                 boundary[patch.element] = true;
-                for (corner, _, inside) in patch.shares() {
-                    let node = geometry.elements[patch.element][corner];
-                    if !inside {
-                        continue;
-                    }
-                    if geometry.constraints.is_dependent(node) {
-                        dependent.push((node, layout.cells[patch.element].1));
+                for node in patch_nodes(&layout, patch) {
+                    if boxes.constraints.is_dependent(node) {
+                        dependent.push((node, layout.pitch[patch.element]));
                         continue;
                     }
                     for c in 0..3 {
                         fixed[3 * node + c] = true;
                     }
+                    held += 1;
                 }
+            }
+            if held == 0 {
+                return Err(format!(
+                    "support {region:?} covers no surface at grid {pitch} mm"
+                ));
             }
         }
         let mut hanging = 0;
-        for (node, size) in dependent {
-            let masters = geometry.constraints.masters(node);
-            if masters.iter().any(|(m, _)| !fixed[3 * m]) {
-                pins.add(geometry.positions[node], level_of(size));
+        for (node, side) in dependent {
+            let masters = boxes.constraints.masters(node);
+            if masters.iter().all(|(m, _)| fixed[3 * m]) {
+                continue;
+            }
+            // 八分木の節点は、一度だけ隣のcellを分割する。分割しても従属が残る節点 (壁の要素の
+            // 面に乗る節点など) と八分木の節点でない節点は、主節点の補間で動くままとする。
+            if let Some(lattice) = layout.lattice(boxes.positions[node])
+                && tried.insert(lattice)
+            {
+                pins.add(lattice, level_of((side / layout.unit).round() as i64));
                 hanging += 1;
             }
         }
         if hanging == 0 {
             return Ok(Supported {
                 layout,
-                geometry,
                 patches,
                 fixed,
                 boundary,
@@ -1384,7 +1994,7 @@ fn supported_mesh(
 }
 
 /// 格子間隔`pitch`の格子で解く。`exclusion`は、拘束と荷重の近傍として応力を判定しない範囲を
-/// 要素の一辺に対する倍数で与える。
+/// 要素の面内の一辺に対する倍数で与える。
 #[allow(clippy::too_many_arguments)]
 fn solve_elastic(
     model: &Model,
@@ -1398,17 +2008,16 @@ fn solve_elastic(
 ) -> Result<ElasticSolution, Unsolved> {
     let Supported {
         layout,
-        geometry,
         patches,
         fixed,
         mut boundary,
         ..
     } = supported_mesh(model, part, case, pitch, refinement, reach)?;
     let elastic = material.elastic.as_ref().expect("validated");
-    let element = unit_element(elastic.poisson_ratio);
-    let nodes = geometry.positions.len();
+    let boxes = &layout.boxes;
+    let nodes = boxes.positions.len();
     let dofs = 3 * nodes;
-    let count = layout.cells.len();
+    let count = boxes.blocks.len();
     let mut rhs = vec![0.0; dofs];
     for force in &case.forces {
         let selected = region_patches(&layout, model, part, &force.region, &patches, reach);
@@ -1421,33 +2030,49 @@ fn solve_elastic(
         for patch in &selected {
             boundary[patch.element] = true;
         }
-        for (node, share) in surface_shares(&layout, &geometry, &selected) {
+        for (node, share) in surface_shares(&layout, &selected) {
             for c in 0..3 {
                 rhs[3 * node + c] += force.newtons[c] * share;
             }
         }
     }
-    if floating(&geometry, |node| fixed[3 * node]) {
+    if floating(&layout, |node| fixed[3 * node]) {
         return Err(format!(
             "a connected piece of the part touches no support at grid {pitch} mm"
         ));
     }
-    let mut displacement = vec![0.0; dofs];
-    let table = vec![
-        element
-            .stiffness
-            .iter()
-            .flatten()
-            .map(|k| elastic.youngs_modulus_mpa * k)
-            .collect(),
-    ];
-    // 一辺Lの要素の剛性は、一辺1の要素のL倍である。
-    let assigned = (0..count).map(|e| (0, layout.size_mm(e))).collect();
-    let hierarchy = Hierarchy::new(Level::new(3, geometry, table, assigned, Vec::new(), fixed));
-    let Some(iterations) = hierarchy.solve(&rhs, &mut displacement) else {
-        return Err(format!("the solver did not converge at grid {pitch} mm"));
+    let mut kinds: Kinds<BoxElement> = Kinds::new(1e-6 * layout.unit);
+    let element_kinds: Vec<usize> = boxes
+        .blocks
+        .iter()
+        .map(|block| {
+            kinds.index(block.size(), |size| {
+                box_element(elastic.poisson_ratio, size)
+            })
+        })
+        .collect();
+    let matrices = kinds
+        .table
+        .iter()
+        .map(|kind| {
+            kind.stiffness
+                .iter()
+                .flatten()
+                .map(|k| elastic.youngs_modulus_mpa * k)
+                .collect()
+        })
+        .collect();
+    let system = System {
+        layout: &layout,
+        dofs: 3,
+        kinds: element_kinds.clone(),
+        matrices,
+        fixed,
+        values: vec![0.0; dofs],
+        rhs,
+        film: Vec::new(),
     };
-    let geometry = hierarchy.fine().geometry();
+    let (displacement, iterations) = system.solve(pitch)?;
 
     let deflection = |node: usize| {
         (0..3)
@@ -1457,11 +2082,6 @@ fn solve_elastic(
     };
     let deflection_mm = (0..nodes).map(deflection).fold(0.0, f64::max);
     let d = elasticity(elastic.poisson_ratio);
-    // 要素の8隅で応力を求める。表面の隅の値は、平らな面の曲げで表面の応力に当たる。
-    let corners = CORNERS.map(|c| {
-        let point = c.map(|v| v as f64);
-        (strain_matrix(point), bubble_matrix(point))
-    });
     let build = part
         .adopted_plan()
         .filter(|plan| plan.process.layering().is_some())
@@ -1473,7 +2093,22 @@ fn solve_elastic(
     let mut displaced = Vec::with_capacity(count);
     let on_surface = surface_mask(count, &patches);
     let mut surface = Vec::new();
-    for (e, nodes) in geometry.elements.iter().enumerate() {
+    // 要素の8隅で応力を求める。表面の隅の値は、平らな面の曲げで表面の応力に当たる。
+    type CornerMatrices = [([[f64; 24]; 6], [[f64; 9]; 6]); 8];
+    let corner_matrices: Vec<CornerMatrices> = kinds
+        .table
+        .iter()
+        .map(|kind| {
+            CORNERS.map(|c| {
+                let point = c.map(|v| v as f64);
+                (
+                    strain_matrix(point, kind.size),
+                    bubble_matrix(point, kind.size),
+                )
+            })
+        })
+        .collect();
+    for (e, nodes) in boxes.elements.iter().enumerate() {
         let moved = nodes.iter().map(|n| deflection(*n)).fold(0.0, f64::max);
         displaced.push((e, moved));
         let mut local = [0.0; 24];
@@ -1482,22 +2117,21 @@ fn solve_elastic(
                 local[3 * a + c] = displacement[3 * node + c];
             }
         }
-        let size = layout.size_mm(e);
+        let kind = &kinds.table[element_kinds[e]];
         let mut mises_max = 0.0f64;
         let mut normal_max = 0.0f64;
         let amplitude: [f64; 9] = std::array::from_fn(|m| {
-            element.internal[m]
+            kind.internal[m]
                 .iter()
                 .zip(local.iter())
                 .map(|(r, u)| r * u)
                 .sum()
         });
-        for (b, g) in &corners {
-            // 一辺Lの要素のひずみは、一辺1の行列の値を1/L倍したものである。
+        for (b, g) in &corner_matrices[element_kinds[e]] {
             let strain: [f64; 6] = std::array::from_fn(|i| {
                 let nodal: f64 = b[i].iter().zip(local.iter()).map(|(b, u)| b * u).sum();
                 let bubble: f64 = g[i].iter().zip(amplitude.iter()).map(|(g, a)| g * a).sum();
-                (nodal + bubble) / size
+                nodal + bubble
             });
             let sigma: [f64; 6] = std::array::from_fn(|i| {
                 elastic.youngs_modulus_mpa * (0..6).map(|m| d[i][m] * strain[m]).sum::<f64>()
@@ -1568,13 +2202,13 @@ fn solve_thermal(
     pitch: f64,
     reach: f64,
 ) -> Result<ThermalSolution, Unsolved> {
-    let (layout, geometry, locator) = mesh(part, pitch, None, &Pins::default(), MAX_ELEMENTS)?;
-    let unit = unit_conduction();
+    let layout = mesh(part, pitch, None, &Pins::default(), MAX_ELEMENTS)?;
+    let boxes = &layout.boxes;
     // 熱伝導率はW/(m·K)で与えられ、mmの格子ではW/(mm·K)とする。
     let conductivity = material.thermal_conductivity_w_per_mk.expect("validated") / 1000.0;
-    let n = geometry.positions.len();
-    let count = layout.cells.len();
-    let patches = exposed(&layout, &locator);
+    let n = boxes.positions.len();
+    let count = boxes.blocks.len();
+    let patches = boxes.exposed();
     let mut fixed = vec![false; n];
     let mut temperature = vec![0.0; n];
     // 節点に固定した温度。異なる温度の領域が節点を共有すると、記述順で解が変わるため解かない。
@@ -1588,7 +2222,10 @@ fn solve_thermal(
             ));
         }
         for patch in &selected {
-            for node in patch_nodes(&geometry, patch) {
+            for node in patch_nodes(&layout, patch) {
+                if boxes.constraints.is_dependent(node) {
+                    continue;
+                }
                 if let Some(other) = assigned[node]
                     && other != item.celsius
                 {
@@ -1606,7 +2243,17 @@ fn solve_thermal(
     let mut rhs = vec![0.0; n];
     let mut film = vec![0.0; n];
     // 1つの面は、最初に一致した対流の領域にだけ属する。
-    let mut claimed = BTreeSet::new();
+    let mut claimed: HashSet<[u64; 6]> = HashSet::new();
+    let key = |patch: &Patch| -> [u64; 6] {
+        [
+            patch.element as u64,
+            (2 * patch.axis + usize::from(patch.positive)) as u64,
+            patch.rect[0][0].to_bits(),
+            patch.rect[0][1].to_bits(),
+            patch.rect[1][0].to_bits(),
+            patch.rect[1][1].to_bits(),
+        ]
+    };
     for item in &case.convection {
         let selected = region_patches(&layout, model, part, &item.region, &patches, reach);
         if selected.is_empty() {
@@ -1616,15 +2263,15 @@ fn solve_thermal(
             ));
         }
         for patch in selected {
-            if !claimed.insert(patch) {
+            if !claimed.insert(key(&patch)) {
                 continue;
             }
             // 熱伝達係数はW/(m²·K)で与えられ、mm²の面ではW/(mm²·K)とする。膜の項は4隅へ
             // 集中させる。従属する隅の分は主節点へ配る。
-            let conductance = item.h_w_per_m2k * 1e-6 * patch.area(&layout);
-            for (corner, share, _) in patch.shares() {
-                let node = geometry.elements[patch.element][corner];
-                for (master, weight) in geometry.constraints.expand(node) {
+            let conductance = item.h_w_per_m2k * 1e-6 * patch_area(&patch);
+            for (corner, share, _) in patch_shares(&layout, &patch) {
+                let node = boxes.elements[patch.element][corner];
+                for (master, weight) in boxes.constraints.expand(node) {
                     film[master] += conductance * share * weight;
                     rhs[master] += conductance * share * weight * item.ambient_c;
                 }
@@ -1639,11 +2286,11 @@ fn solve_thermal(
                 input.region
             ));
         }
-        for (node, share) in surface_shares(&layout, &geometry, &selected) {
+        for (node, share) in surface_shares(&layout, &selected) {
             rhs[node] += input.watts * share;
         }
     }
-    if floating(&geometry, |node| fixed[node] || film[node] > 0.0) {
+    if floating(&layout, |node| fixed[node] || film[node] > 0.0) {
         return Err(format!(
             "a connected piece of the part touches no convection or fixed temperature at grid {pitch} mm"
         ));
@@ -1661,15 +2308,29 @@ fn solve_thermal(
             temperature[node] = start;
         }
     }
-    let table = vec![unit.iter().flatten().map(|k| conductivity * k).collect()];
-    // 一辺Lの要素の伝導行列は、一辺1の要素のL倍である。
-    let scales = (0..count).map(|e| (0, layout.size_mm(e))).collect();
-    let hierarchy = Hierarchy::new(Level::new(1, geometry, table, scales, film, fixed));
-    let Some(iterations) = hierarchy.solve(&rhs, &mut temperature) else {
-        return Err(format!("the solver did not converge at grid {pitch} mm"));
+    let mut kinds: Kinds<Vec<f64>> = Kinds::new(1e-6 * layout.unit);
+    let element_kinds: Vec<usize> = boxes
+        .blocks
+        .iter()
+        .map(|block| kinds.index(block.size(), box_conduction))
+        .collect();
+    let matrices = kinds
+        .table
+        .iter()
+        .map(|k| k.iter().map(|v| conductivity * v).collect())
+        .collect();
+    let system = System {
+        layout: &layout,
+        dofs: 1,
+        kinds: element_kinds,
+        matrices,
+        fixed,
+        values: temperature,
+        rhs,
+        film,
     };
-    let geometry = hierarchy.fine().geometry();
-    let cells: Vec<(usize, f64)> = geometry
+    let (temperature, iterations) = system.solve(pitch)?;
+    let cells: Vec<(usize, f64)> = boxes
         .elements
         .iter()
         .enumerate()
@@ -1821,7 +2482,7 @@ fn limit_check(
         } else {
             1.0
         };
-        let mut mask = vec![false; layout.cells.len()];
+        let mut mask = vec![false; layout.pitch.len()];
         for (element, value) in cells {
             if reference + (value - reference) * ratio > limit {
                 mask[*element] = true;
@@ -1858,9 +2519,8 @@ pub enum Quantity {
     Temperature,
 }
 
-/// 部品の表面のcellに置いた解析の量。最も細かい格子の解の値 (外挿前) であり、判定には使わない。
-/// viewerが部品の表面を色分けするために使う。cellの位置は格子座標で、点`origin + lattice·座標`
-/// に当たる。
+/// 部品の表面の要素に置いた解析の量。最も細かい格子の解の値 (外挿前) であり、判定には使わない。
+/// viewerが部品の表面を色分けするために使う。要素は軸平行の直方体で、壁の要素を含む。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Field {
@@ -1872,18 +2532,15 @@ pub struct Field {
     pub limit: Option<f64>,
     /// 値の基準。温度では周囲温度と固定温度の最小、他は0。
     pub reference: f64,
-    /// cellの一辺の最小。単位はmm。
+    /// 要素の面内の一辺の最小。単位はmm。
     pub pitch: f64,
-    /// cellの一辺の最大。一様な格子ではNone。単位はmm。
+    /// 要素の面内の一辺の最大。一様な格子ではNone。単位はmm。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_pitch: Option<f64>,
-    /// 格子座標の原点と単位。単位はmm。
-    pub origin: [f64; 3],
-    pub lattice: f64,
-    /// 表面のcellの最小の隅の格子座標と一辺、および値。
-    pub cells: Vec<[i64; 4]>,
+    /// 表面の要素の最小と最大の隅 (x、y、z、x、y、z)、および値。単位はmm。
+    pub cells: Vec<[f64; 6]>,
     pub values: Vec<f32>,
-    /// 拘束と荷重の近傍で応力を判定しないcell。`cells`と同じ順。応力以外では空。
+    /// 拘束と荷重の近傍で応力を判定しない要素。`cells`と同じ順。応力以外では空。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded: Vec<bool>,
     /// 判定しない近傍の、拘束と荷重の領域からの距離の最大。応力以外ではNone。単位はmm。
@@ -1894,67 +2551,81 @@ pub struct Field {
     pub min_exclusion_mm: Option<f64>,
 }
 
-/// 分布の表面のcellを、一辺ごとに最小の隅で引く索引。
+/// 分布の表面の要素を、空間を立方体に分けて引く索引。
 struct Sampler<'a> {
     field: &'a Field,
-    /// 一辺 (大きい順) と、最小の隅から`cells`の位置。
-    index: Vec<(i64, HashMap<[i64; 3], usize>)>,
+    bucket: f64,
+    index: HashMap<[i64; 3], Vec<usize>>,
 }
 
 impl<'a> Sampler<'a> {
     fn new(field: &'a Field) -> Self {
-        let mut index: Vec<(i64, HashMap<[i64; 3], usize>)> = Vec::new();
+        let bucket = field
+            .cells
+            .iter()
+            .map(|c| (0..3).map(|k| c[k + 3] - c[k]).fold(0.0, f64::max))
+            .fold(0.0, f64::max)
+            .max(1e-9);
+        let mut index: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
         for (k, cell) in field.cells.iter().enumerate() {
-            let size = cell[3];
-            let slot = match index.iter().position(|(s, _)| *s == size) {
-                Some(slot) => slot,
-                None => {
-                    index.push((size, HashMap::new()));
-                    index.len() - 1
+            let low: [i64; 3] = std::array::from_fn(|a| (cell[a] / bucket).floor() as i64);
+            let high: [i64; 3] = std::array::from_fn(|a| (cell[a + 3] / bucket).floor() as i64);
+            for z in low[2]..=high[2] {
+                for y in low[1]..=high[1] {
+                    for x in low[0]..=high[0] {
+                        index.entry([x, y, z]).or_default().push(k);
+                    }
                 }
-            };
-            index[slot].1.insert([cell[0], cell[1], cell[2]], k);
+            }
         }
-        index.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-        Self { field, index }
+        Self {
+            field,
+            bucket,
+            index,
+        }
     }
 
-    /// 点に最も近い表面のcellの番号 (`cells`の位置)。中心がそのcellの一辺の2倍以内に無ければ
-    /// 候補としない。
+    /// 点に最も近い表面の要素の番号 (`cells`の位置)。点と要素の距離が、その要素の最も短い辺の
+    /// 1.5倍以内に無ければ候補としない。
     fn nearest(&self, point: [f32; 3]) -> Option<usize> {
-        let field = self.field;
-        let position: [f64; 3] = std::array::from_fn(|axis| {
-            (f64::from(point[axis]) - field.origin[axis]) / field.lattice
-        });
-        let mut best: Option<(f64, usize)> = None;
-        for (size, cells) in &self.index {
-            let s = *size as f64;
-            // 中心 (i + 1/2)·sが点から2s以内にあるcellの番号i。
-            let range: [(i64, i64); 3] = std::array::from_fn(|axis| {
-                (
-                    ((position[axis] - 2.5 * s) / s).ceil() as i64,
-                    ((position[axis] + 1.5 * s) / s).floor() as i64,
-                )
-            });
-            for z in range[2].0..=range[2].1 {
-                for y in range[1].0..=range[1].1 {
-                    for x in range[0].0..=range[0].1 {
-                        let Some(k) = cells.get(&[x * size, y * size, z * size]) else {
+        let p: [f64; 3] = point.map(f64::from);
+        let reach = 1.5 * self.bucket;
+        let low: [i64; 3] = std::array::from_fn(|a| ((p[a] - reach) / self.bucket).floor() as i64);
+        let high: [i64; 3] = std::array::from_fn(|a| ((p[a] + reach) / self.bucket).floor() as i64);
+        let mut best: Option<(f64, f64, usize)> = None;
+        for z in low[2]..=high[2] {
+            for y in low[1]..=high[1] {
+                for x in low[0]..=high[0] {
+                    let Some(list) = self.index.get(&[x, y, z]) else {
+                        continue;
+                    };
+                    for &k in list {
+                        let cell = &self.field.cells[k];
+                        let gap: f64 = (0..3)
+                            .map(|a| (cell[a] - p[a]).max(p[a] - cell[a + 3]).max(0.0).powi(2))
+                            .sum::<f64>()
+                            .sqrt();
+                        let shortest = (0..3)
+                            .map(|a| cell[a + 3] - cell[a])
+                            .fold(f64::MAX, f64::min);
+                        if gap > 1.5 * shortest {
                             continue;
-                        };
-                        let distance: f64 = [x, y, z]
-                            .iter()
-                            .zip(position)
-                            .map(|(i, p)| ((*i as f64 + 0.5) * s - p).powi(2))
+                        }
+                        // 距離が等しければ中心の近い要素を選ぶ。
+                        let centre: f64 = (0..3)
+                            .map(|a| ((cell[a] + cell[a + 3]) / 2.0 - p[a]).powi(2))
                             .sum();
-                        if distance <= 4.0 * s * s && best.is_none_or(|(d, _)| distance < d) {
-                            best = Some((distance, *k));
+                        let better = best.is_none_or(|(g, c, _)| {
+                            gap < g - 1e-12 || ((gap - g).abs() <= 1e-12 && centre < c)
+                        });
+                        if better {
+                            best = Some((gap, centre, k));
                         }
                     }
                 }
             }
         }
-        best.map(|(_, k)| k)
+        best.map(|(_, _, k)| k)
     }
 
     fn value(&self, point: [f32; 3]) -> f32 {
@@ -1963,8 +2634,8 @@ impl<'a> Sampler<'a> {
     }
 }
 
-/// 点ごとの、最も近い表面のcellの値と、そのcellが判定しない近傍にあるか。cellの一辺の2倍以内に
-/// 表面のcellが無い点の値はNaNとする。点はviewerの部品meshの頂点で、組立座標である。
+/// 点ごとの、最も近い表面の要素の値と、その要素が判定しない近傍にあるか。要素の最も短い辺の
+/// 1.5倍以内に表面の要素が無い点の値はNaNとする。点はviewerの部品meshの頂点で、組立座標である。
 pub fn sample(field: &Field, points: &[[f32; 3]]) -> (Vec<f32>, Vec<bool>) {
     let sampler = Sampler::new(field);
     points
@@ -2100,8 +2771,6 @@ fn field(
         reference,
         pitch: low,
         max_pitch: (high > low).then_some(high),
-        origin: layout.origin,
-        lattice: layout.unit,
         cells: Vec::new(),
         values: Vec::new(),
         excluded: Vec::new(),
@@ -2110,8 +2779,15 @@ fn field(
     };
     let mut any_excluded = false;
     for (element, value, excluded) in cells {
-        let (at, size) = layout.cells[element];
-        field.cells.push([at[0], at[1], at[2], size]);
+        let block = &layout.boxes.blocks[element];
+        field.cells.push([
+            block.low[0],
+            block.low[1],
+            block.low[2],
+            block.high[0],
+            block.high[1],
+            block.high[2],
+        ]);
         field.values.push(value as f32);
         field.excluded.push(excluded);
         any_excluded |= excluded;
@@ -2208,6 +2884,16 @@ pub fn evaluate_with_fields(model: &Model) -> Result<(Vec<Check>, Vec<Field>), S
             middle.layout.label(),
             coarse.layout.label(),
         ];
+        // 壁の要素の数。厚さ方向に1要素の六面体で表した薄い壁である。
+        let walls = if fine.layout.walls > 0 {
+            format!(
+                "; thin walls as one-element-thick plates in {} of {} elements",
+                fine.layout.walls,
+                fine.layout.pitch.len()
+            )
+        } else {
+            String::new()
+        };
         let allowable = material.allowable_stress_mpa.expect("validated") / case.safety_factor;
         let surface = || fine.surface.iter();
         fields.push(with_exclusion(
@@ -2250,7 +2936,7 @@ pub fn evaluate_with_fields(model: &Model) -> Result<(Vec<Check>, Vec<Field>), S
             surface().map(|s| (s.element, s.deflection, false)),
         ));
         let context = format!(
-            "part {}; safety factor {}; {} CG iterations; stresses at element corners, excluding cells within {within} of supports and loads{skipped}",
+            "part {}; safety factor {}; {} CG iterations; stresses at element corners, excluding cells within {within} of supports and loads{walls}{skipped}",
             part.id, case.safety_factor, fine.iterations
         );
         let solutions = [&fine, &middle, &coarse];
@@ -2658,8 +3344,7 @@ mod tests {
             .iter()
             .map(|cell| {
                 std::array::from_fn::<f32, 3, _>(|axis| {
-                    let centre = cell[axis] as f64 + cell[3] as f64 / 2.0;
-                    (stress.origin[axis] + centre * stress.lattice) as f32
+                    ((cell[axis] + cell[axis + 3]) / 2.0) as f32
                 })
             })
             .max_by(|a, b| a.iter().sum::<f32>().total_cmp(&b.iter().sum::<f32>()))
@@ -2828,27 +3513,29 @@ mod tests {
     }
 
     #[test]
-    fn thin_plate_is_refined_to_match_beam_theory() {
-        // 長さ15 mm、幅3 mm、厚さ1.5 mmの板の片持ち梁。格子0.5 mmでは最も粗い格子で厚さが1 cell
-        // に満たないため、厚さから一辺0.125 mmに細かくする (最も粗い格子で厚さ3 cell)。
+    fn thin_plate_as_walls_matches_beam_theory() {
+        // 長さ15 mm、幅3 mm、厚さ1.5 mmの板の片持ち梁。厚さは格子0.5 mmの12倍に満たず、幅は厚さの
+        // 2倍あるため、厚さ方向に1要素の壁の要素で表す。面内の一辺は、最も粗い格子で幅が3 cellと
+        // なる0.25 mmとする。
         let mut model = bar(15.0, 3.0, 1.5, molding());
-        // 端面を選ぶboxは、端のcell (一辺0.125 mm) の側面の中心を含まない厚さとする。
-        let face = |at: f64| Region::Box {
-            min: [at - 0.01, -1.0, -1.0],
-            max: [at + 0.01, 100.0, 100.0],
-        };
-        let mut case = cantilever("bend", 15.0, [0.0, 0.0, -0.01]);
-        case.supports = vec![face(0.0)];
-        case.forces[0].region = face(15.0);
-        model.analyses.structural.push(case);
+        model
+            .analyses
+            .structural
+            .push(cantilever("bend", 15.0, [0.0, 0.0, -0.01]));
         let checks = evaluate(&model).unwrap();
         let deflection = find(&checks, "bend/deflection");
         assert_eq!(deflection.status, Status::Pass, "{}", deflection.message);
-        assert!(
-            deflection.message.contains("(grid 0.125 mm)"),
-            "{}",
-            deflection.message
-        );
+        for label in [
+            "(grid 0.25 mm)",
+            "(grid 1 mm)",
+            "plates in 720 of 720 elements",
+        ] {
+            assert!(
+                deflection.message.contains(label),
+                "{label}: {}",
+                deflection.message
+            );
+        }
         let inertia = 3.0 * 1.5f64.powi(3) / 12.0;
         let expected = 0.01 * 15f64.powi(3) / (3.0 * E_MPA * inertia)
             + 0.01 * 15.0 / (5.0 / 6.0 * E_MPA / 2.0 * 4.5);
@@ -2858,10 +3545,11 @@ mod tests {
             "expected {expected}: {}",
             deflection.message
         );
-        // 拘束から1 mm (0.125 mmの8 cell分) の外の、最大の曲げ応力F(L - x)c/I。
+        // 拘束から2 mm (0.25 mmの8 cell分) の外の要素の隅のうち、拘束に最も近いx = 2.25 mmの
+        // 断面の曲げ応力F(L - x)c/I。
         let stress = find(&checks, "bend/stress");
         assert_eq!(stress.status, Status::Pass, "{}", stress.message);
-        let sigma = 0.01 * (15.0 - 1.0) * 0.75 / inertia;
+        let sigma = 0.01 * (15.0 - 2.25) * 0.75 / inertia;
         let root = value(stress, "von Mises stress");
         assert!(
             (root - sigma).abs() / sigma < 0.1,
@@ -2871,16 +3559,110 @@ mod tests {
     }
 
     #[test]
+    fn clamped_square_plate_matches_plate_theory() {
+        // 一辺20 mm、厚さ1 mmの正方形の板の4辺を固定し、上面に合計1 Nの一様な圧力を掛ける。
+        // 中央のたわみはw = 0.00126·q·a⁴/D (Timoshenko、固定の辺ではPoisson比に依らない)、
+        // D = E·t³/12 (ν = 0)。板は厚さ方向に1要素の壁の要素で表す。
+        let mut model = bar(20.0, 20.0, 1.0, molding());
+        let side = |axis: usize, at: f64| {
+            let mut min = [-1.0, -1.0, -1.0];
+            let mut max = [21.0, 21.0, 2.0];
+            min[axis] = at - 0.1;
+            max[axis] = at + 0.1;
+            Region::Box { min, max }
+        };
+        model.analyses.structural.push(StructuralCase {
+            id: "press".into(),
+            part: "bar".into(),
+            supports: vec![side(0, 0.0), side(0, 20.0), side(1, 0.0), side(1, 20.0)],
+            forces: vec![Force {
+                region: Region::Box {
+                    min: [-1.0, -1.0, 0.9],
+                    max: [21.0, 21.0, 1.1],
+                },
+                newtons: [0.0, 0.0, -1.0],
+            }],
+            safety_factor: 1.0,
+            max_deflection_mm: Some(10.0),
+            voxel_mm: None,
+        });
+        let checks = evaluate(&model).unwrap();
+        let deflection = find(&checks, "press/deflection");
+        assert_eq!(deflection.status, Status::Pass, "{}", deflection.message);
+        assert!(
+            deflection
+                .message
+                .contains("plates in 1600 of 1600 elements"),
+            "{}",
+            deflection.message
+        );
+        let rigidity = E_MPA / 12.0;
+        let expected = 0.00126 * (1.0 / 400.0) * 20f64.powi(4) / rigidity;
+        let w = value(deflection, "deflection");
+        assert!(
+            (w - expected).abs() / expected < 0.05,
+            "expected {expected}: {}",
+            deflection.message
+        );
+    }
+
+    #[test]
+    fn plate_attached_to_a_block_matches_beam_theory() {
+        // 一辺6 mmの立方体の塊 (八分木のcell) から、長さ30 mm、幅6 mm、厚さ1.5 mmの板 (壁の要素)
+        // が伸びる。塊の背面を固定し、板の先端を押す。板の厚さは格子1 mmと2 mmの格子の線に
+        // 揃わない。たわみは板の片持ち梁の値に、付け根の局所的な変形の分だけ加わる。
+        let mut model = bar(6.0, 6.0, 6.0, molding());
+        let mut plate = model.parts[0].features[0].clone();
+        plate.id = "plate".into();
+        plate.shape = Shape::Box {
+            min: [6.0, 0.0, 0.0],
+            max: [36.0, 6.0, 1.5],
+        };
+        model.parts[0].features.push(plate);
+        model
+            .analyses
+            .structural
+            .push(cantilever("tip", 36.0, [0.0, 0.0, -0.01]));
+        let (checks, fields) = evaluate_with_fields(&model).unwrap();
+        let deflection = find(&checks, "tip/deflection");
+        assert_eq!(deflection.status, Status::Pass, "{}", deflection.message);
+        let inertia = 6.0 * 1.5f64.powi(3) / 12.0;
+        let beam = 0.01 * 30f64.powi(3) / (3.0 * E_MPA * inertia)
+            + 0.01 * 30.0 / (5.0 / 6.0 * E_MPA / 2.0 * 9.0);
+        let delta = value(deflection, "deflection");
+        assert!(
+            delta > 0.98 * beam && delta < 1.1 * beam,
+            "beam {beam}: {}",
+            deflection.message
+        );
+        assert!(
+            deflection
+                .message
+                .contains("thin walls as one-element-thick plates in")
+        );
+        // 分布は壁の要素と塊のcellの両方に値を持つ。
+        let stress = &fields[0];
+        assert!(
+            stress
+                .cells
+                .iter()
+                .any(|c| (c[5] - c[2] - 1.5).abs() < 1e-9)
+        );
+        assert!(stress.cells.iter().any(|c| c[0] < 6.0 && c[5] > 2.0));
+    }
+
+    #[test]
     fn supports_on_a_change_of_cell_size_hold_the_whole_face() {
-        // 脚 (2×3×4 mm) の下端から薄い板 (厚さ1.4375 mm = 23×0.0625 mm) が伸びる。板の上面を
-        // 拘束すると、上面の脚側の縁の節点は脚の大きいcell (0.125 mm) の辺の中点に乗り、
-        // 主節点の一方は上面より上にある。脚のcellを分割し、上面のすべての節点を拘束する。
+        // 脚 (2×3×4 mm) の下端から薄い帯 (厚さ1.4375 mm = 23×0.0625 mm、幅2 mm) が伸びる。帯は
+        // 幅が厚さの2倍に満たないため壁とせず、八分木で細かくする。帯の上面を拘束すると、上面の
+        // 脚側の縁の節点は脚の大きいcellの辺の中点に乗り、主節点の一方は上面より上にある。脚の
+        // cellを分割し、上面のすべての節点を拘束する。
         let mut model = bar(2.0, 3.0, 4.0, molding());
         let mut plate = model.parts[0].features[0].clone();
         plate.id = "plate".into();
         plate.shape = Shape::Box {
             min: [2.0, 0.0, 0.0],
-            max: [5.0, 3.0, 1.4375],
+            max: [5.0, 2.0, 1.4375],
         };
         model.parts[0].features.push(plate);
         let mut case = cantilever("hold", 5.0, [0.0, 0.0, -1.0]);
@@ -2892,7 +3674,8 @@ mod tests {
         let refinement = Refinement::new(part, 0.5).unwrap();
         let supported = supported_mesh(&model, part, &case, 0.5, refinement.as_ref(), 1.0).unwrap();
         assert!(supported.rounds > 0);
-        let geometry = &supported.geometry;
+        assert_eq!(supported.layout.walls, 0);
+        let geometry = &supported.layout.boxes;
         let region = &case.supports[0];
         let selected = region_patches(
             &supported.layout,
@@ -2904,7 +3687,7 @@ mod tests {
         );
         assert!(!selected.is_empty());
         for patch in &selected {
-            for (corner, _, inside) in patch.shares() {
+            for (corner, _, inside) in patch_shares(&supported.layout, patch) {
                 let node = geometry.elements[patch.element][corner];
                 if !inside {
                     continue;
@@ -2928,12 +3711,12 @@ mod tests {
         let model = bar(15.0, 3.0, 1.5, molding());
         let part = &model.parts[0];
         let refinement = Refinement::new(part, 0.5).unwrap().expect("thin plate");
-        let Err(reason) = mesh(part, 0.5, Some(&refinement), &Pins::default(), 1000) else {
+        // 壁の要素は720、一様な格子は540。
+        let Err(reason) = mesh(part, 0.5, Some(&refinement), &Pins::default(), 600) else {
             panic!("the mesh exceeds the limit");
         };
-        assert!(reason.contains("above the limit of 1000"), "{reason}");
-        // 細かくしない格子は上限に収まる。
-        assert!(mesh(part, 0.5, None, &Pins::default(), 1000).is_ok());
+        assert!(reason.contains("above the limit of 600"), "{reason}");
+        assert!(mesh(part, 0.5, None, &Pins::default(), 600).is_ok());
     }
 
     #[test]
