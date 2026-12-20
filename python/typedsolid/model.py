@@ -18,7 +18,8 @@ Rule = Literal[
     "final_wall_thickness", "neck_section", "closed_cavity",
     "support_free", "disassembly_path", "disassembly_separation", "fastener_fit", "snap_fit",
     "fastener_release", "connector_fit", "resin_drain", "resin_suction", "milling_reach", "milling_corner",
-    "mold_undercut", "mold_thick_wall", "mold_draft", "strength", "thermal",
+    "mold_undercut", "mold_thick_wall", "mold_draft", "strength", "thermal", "modal", "stability",
+    "print_feasibility", "mechanism_motion", "strap_strength", "dimensional_tolerance",
 ]
 SourceKind = Literal["datasheet", "measured", "other"]
 
@@ -56,7 +57,21 @@ class Fillet:
     kind: Literal["fillet"] = "fillet"
 
 
-Shape = Box | Cylinder | Fillet
+@dataclass(frozen=True)
+class Chamfer:
+    """軸平行の辺に沿う面取り (直角三角柱)。辺の位置edge (軸に垂直な平面上の2座標) から
+    towardの2方向へdistances離れた2点を結ぶ直角三角形を、軸方向の範囲spanに伸ばす。
+    addでは凹んだ内角を直線勾配で埋め、cutでは凸の辺を面取りする。通常はinner_chamferとbevel_edgeで作る。"""
+
+    axis: Axis
+    edge: Vec2
+    distances: Vec2
+    span: Vec2
+    toward: tuple[Direction, Direction]
+    kind: Literal["chamfer"] = "chamfer"
+
+
+Shape = Box | Cylinder | Fillet | Chamfer
 
 
 @dataclass(frozen=True)
@@ -94,6 +109,31 @@ def round_edge(
     return Feature(id, Fillet(axis, edge, radius, span, toward), role, "cut")
 
 
+def _chamfer_distances(distance: float | Vec2) -> Vec2:
+    if isinstance(distance, (int, float)) and not isinstance(distance, bool):
+        value = float(distance)
+        return (value, value)
+    if isinstance(distance, tuple) and len(distance) == 2:
+        return (float(distance[0]), float(distance[1]))
+    raise ValueError("chamfer distance must be a float or a (d0, d1) pair")
+
+
+def inner_chamfer(
+    id: str, axis: Axis, edge: Vec2, distance: float | Vec2, span: Vec2,
+    toward: tuple[Direction, Direction], role: Role = "generic",
+) -> Feature:
+    """凹んだ内角を直線勾配で埋める (gusset / 45°支持面)。distanceは単一値 (等脚) または軸順の2値の組。"""
+    return Feature(id, Chamfer(axis, edge, _chamfer_distances(distance), span, toward), role, "add")
+
+
+def bevel_edge(
+    id: str, axis: Axis, edge: Vec2, distance: float | Vec2, span: Vec2,
+    toward: tuple[Direction, Direction], role: Role = "generic",
+) -> Feature:
+    """凸の辺を直線で面取りする。towardは辺から材料の内側へ向かう2方向 (軸に垂直な2軸の順)。"""
+    return Feature(id, Chamfer(axis, edge, _chamfer_distances(distance), span, toward), role, "cut")
+
+
 @dataclass(frozen=True)
 class Fdm:
     """熱溶解積層の特性。既定値は旧版のPolicyの既定値と同じであり、特定の機種の値ではない。"""
@@ -104,6 +144,12 @@ class Fdm:
     overhang_angle_deg: float = 45.0
     # 両端が支持された未支持区間の許容長。
     bridge_max_mm: float = 5.0
+    # サポート材体積の部品体積に対する許容上限比。
+    max_support_ratio: float | None = None
+    # サポート材除去のために外部から到達すべき通路の最小幅 (mm)。
+    min_support_access_mm: float | None = None
+    # 造形板に接する最下層に要求する最小密着面積 (mm²)。
+    min_bed_area_mm2: float | None = None
     kind: Literal["fdm"] = "fdm"
 
 
@@ -118,6 +164,9 @@ class Resin:
     overhang_angle_deg: float
     bridge_max_mm: float
     min_drain_mm: float
+    max_support_ratio: float | None = None
+    min_support_access_mm: float | None = None
+    min_bed_area_mm2: float | None = None
     kind: Literal["resin"] = "resin"
 
 
@@ -219,6 +268,8 @@ class Material:
     allowable_stress_mpa: float | None = None
     interlayer_allowable_stress_mpa: float | None = None
     thermal_conductivity_w_per_mk: float | None = None
+    density_kg_per_m3: float | None = None
+    thermal_expansion_per_k: float | None = None
 
 
 @dataclass(frozen=True)
@@ -410,6 +461,76 @@ class Connector:
 
 
 @dataclass(frozen=True)
+class RevoluteJoint:
+    """軸平行のヒンジ軸周りの回転関節。range_degは組立姿勢 (0°) を含む角度範囲 (度)。"""
+
+    axis: Axis
+    pivot: Vec2
+    range_deg: Vec2
+    contact_radius_mm: float | None = None
+    kind: Literal["revolute"] = "revolute"
+
+
+@dataclass(frozen=True)
+class PrismaticJoint:
+    """軸平行の並進スライダ関節。range_mmは組立姿勢 (0 mm) を含む移動量範囲 (mm)。"""
+
+    direction: Direction
+    range_mm: Vec2
+    kind: Literal["prismatic"] = "prismatic"
+
+
+JointKind = RevoluteJoint | PrismaticJoint
+
+
+@dataclass(frozen=True)
+class Joint:
+    """部品間の物理的な可動関節。全可動域にわたる干渉・噛み込みと動作隙間を検査する。"""
+
+    id: str
+    part: str
+    base: str
+    kind: JointKind
+    clearance_mm: float = 0.0
+
+
+@dataclass(frozen=True)
+class StrapHole:
+    """ストラップ穴・ランヤードラグ。貫通径、引張荷重に対する縁破断、および層間剥離を検査する。"""
+
+    id: str
+    part: str
+    axis: Axis
+    center: Vec2
+    bore_mm: float
+    span: Vec2
+    pull_direction: Direction
+    pull_newtons: float
+    safety_factor: float = 2.0
+
+
+@dataclass(frozen=True)
+class ToleranceFit:
+    """製造寸法公差と温度変化 (定常熱伝導FEMまたは運転温度指定) の熱膨張差を重ね合わせた隙間検証。"""
+
+    id: str
+    part: str
+    nominal_dimension_mm: float
+    nominal_gap_mm: float
+    part_tolerance_mm: float
+    mate_tolerance_mm: float
+    min_gap_mm: float
+    source: str
+    mate: str | None = None
+    part_is_outer: bool = True
+    max_gap_mm: float | None = None
+    reference_temperature_c: float | None = None
+    operating_temperature_c: float | None = None
+    thermal_case: str | None = None
+    mate_thermal_expansion_per_k: float | None = None
+
+
+@dataclass(frozen=True)
 class Surface:
     """部品の表面すべて。"""
 
@@ -467,10 +588,13 @@ class StructuralCase:
     id: str
     part: str
     supports: tuple[Region, ...]
-    forces: tuple[Force, ...]
-    safety_factor: float
+    forces: tuple[Force, ...] = ()
+    safety_factor: float = 1.0
     max_deflection_mm: float | None = None
     voxel_mm: float | None = None
+    acceleration_m_per_s2: Vec3 | None = None
+    thermal_case: str | None = None
+    reference_temperature_c: float | None = None
 
 
 @dataclass(frozen=True)
@@ -517,11 +641,47 @@ class ThermalCase:
 
 
 @dataclass(frozen=True)
+class ModalCase:
+    """部品1つの固有振動数 (モーダル) 解析ケース。第1次固有振動数の下限と加振周波数帯との離調を判定する。"""
+
+    id: str
+    part: str
+    supports: tuple[Region, ...]
+    min_frequency_hz: float
+    excitation_hz: tuple[float, ...] = ()
+    min_resonance_margin: float | None = None
+    voxel_mm: float | None = None
+
+
+@dataclass(frozen=True)
+class Payload:
+    """収納物・搭載物 (工具、基板など部品として形状を持たない物) の質量 (g) と重心 (mm)。"""
+
+    id: str
+    mass_g: float
+    center: Vec3
+
+
+@dataclass(frozen=True)
+class StabilityCase:
+    """部品群と収納物を合わせた重心・接地凸包・静的転倒角の解析ケース。"""
+
+    id: str
+    parts: tuple[str, ...]
+    min_tip_angle_deg: float
+    down: Direction = "minus_z"
+    payloads: tuple[Payload, ...] = ()
+    voxel_mm: float | None = None
+
+
+@dataclass(frozen=True)
 class Analyses:
-    """強度と熱の解析ケース。宣言しない種類のruleは未評価として残る。"""
+    """強度・熱・固有振動数・転倒安定性の解析ケース。宣言しない種類のruleは未評価として残る。"""
 
     structural: tuple[StructuralCase, ...] = ()
     thermal: tuple[ThermalCase, ...] = ()
+    modal: tuple[ModalCase, ...] = ()
+    stability: tuple[StabilityCase, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -568,12 +728,78 @@ def _expand_access(data: dict) -> dict:
     return {**data, "sweeps": derived + list(data["sweeps"])}
 
 
+def _shape_from_dict(data: dict) -> Shape:
+    kind = data["kind"]
+    if kind == "box":
+        return Box(tuple(data["min"]), tuple(data["max"]))
+    if kind == "cylinder":
+        return Cylinder(data["axis"], tuple(data["center"]), data["radius"], tuple(data["span"]))
+    if kind == "fillet":
+        return Fillet(
+            data["axis"], tuple(data["edge"]), data["radius"],
+            tuple(data["span"]), tuple(data["toward"]),
+        )
+    if kind == "chamfer":
+        return Chamfer(
+            data["axis"], tuple(data["edge"]), tuple(data["distances"]),
+            tuple(data["span"]), tuple(data["toward"]),
+        )
+    raise ValueError(f"unsupported shape kind: {kind}")
+
+
+def _process_from_dict(data: dict) -> Process:
+    kind = data["kind"]
+    if kind == "fdm":
+        return Fdm(
+            data["min_wall_mm"],
+            data["overhang_angle_deg"],
+            data["bridge_max_mm"],
+            max_support_ratio=data.get("max_support_ratio"),
+            min_support_access_mm=data.get("min_support_access_mm"),
+            min_bed_area_mm2=data.get("min_bed_area_mm2"),
+        )
+    if kind == "resin":
+        return Resin(
+            data["min_wall_mm"],
+            data["overhang_angle_deg"],
+            data["bridge_max_mm"],
+            data["min_drain_mm"],
+            max_support_ratio=data.get("max_support_ratio"),
+            min_support_access_mm=data.get("min_support_access_mm"),
+            min_bed_area_mm2=data.get("min_bed_area_mm2"),
+        )
+    if kind == "milling":
+        setups = tuple(Orientation(**setup) for setup in data.get("additional_setups", ()))
+        return Milling(
+            data["min_wall_mm"], data["tool_diameter_mm"], data["tool_length_mm"],
+            additional_setups=setups,
+        )
+    if kind == "molding":
+        return Molding(data["min_wall_mm"], data["max_wall_mm"])
+    raise ValueError(f"unsupported process kind: {kind}")
+
+
+def _region_from_dict(data: dict) -> Region:
+    kind = data["kind"]
+    if kind == "surface":
+        return Surface()
+    if kind == "box":
+        return Box(tuple(data["min"]), tuple(data["max"]))
+    if kind == "fastener":
+        return AtFastener(data["id"])
+    if kind == "keepout":
+        return AtKeepout(data["id"])
+    if kind == "connector":
+        return AtConnector(data["id"])
+    raise ValueError(f"unsupported region kind: {kind}")
+
+
 @dataclass(frozen=True)
 class Model:
     parts: tuple[Part, ...]
     keepouts: tuple[Keepout, ...] = ()
     policy: Policy = field(default_factory=Policy)
-    schema_version: int = 14
+    schema_version: int = 15
     units: Literal["mm"] = "mm"
     # 後から加えたfieldは末尾に置き、既存の位置引数 (parts, keepouts, policy) を保つ。
     assembly: Assembly = field(default_factory=Assembly)
@@ -585,6 +811,276 @@ class Model:
     # 製造案を持たない部品に補う製造案。
     default_manufacturing: ManufacturingPlan = DEFAULT_PLAN
     analyses: Analyses = field(default_factory=Analyses)
+    joints: tuple[Joint, ...] = ()
+    strap_holes: tuple[StrapHole, ...] = ()
+    tolerances: tuple[ToleranceFit, ...] = ()
+
+    @classmethod
+    def from_json(cls, raw: str) -> "Model":
+        """JSON文字列からモデルを復元する。旧版のschemaはRust側で現行版へ昇格・検証する。"""
+        data = json.loads(_native.normalize_model(raw))
+        parts = tuple(
+            Part(
+                id=part["id"],
+                features=tuple(
+                    Feature(
+                        id=feat["id"],
+                        shape=_shape_from_dict(feat["shape"]),
+                        role=feat["role"],
+                        operation=feat["operation"],
+                    )
+                    for feat in part["features"]
+                ),
+                material=part.get("material"),
+                manufacturing=tuple(
+                    ManufacturingPlan(
+                        id=plan["id"],
+                        process=_process_from_dict(plan["process"]),
+                        source=plan["source"],
+                        orientation=Orientation(**plan.get("orientation", {})),
+                        material=plan.get("material"),
+                    )
+                    for plan in part["manufacturing"]
+                ),
+                adopted=part["adopted"],
+            )
+            for part in data["parts"]
+        )
+        keepouts = tuple(
+            Keepout(
+                id=item["id"],
+                shape=_shape_from_dict(item["shape"]),
+                clearance_mm=Clearance(**item["clearance_mm"]),
+                attached_to=item.get("attached_to"),
+            )
+            for item in data["keepouts"]
+        )
+        sweeps = tuple(
+            Sweep(
+                id=item["id"],
+                direction=item["direction"],
+                shape=_shape_from_dict(item["shape"]) if "shape" in item else None,
+                keepout=item.get("keepout"),
+                distance_mm=item["distance_mm"],
+                after_step=item.get("after_step"),
+            )
+            for item in data.get("sweeps", ())
+        )
+        assembly_raw = data.get("assembly", {})
+        assembly = Assembly(
+            steps=tuple(
+                Step(
+                    id=step["id"],
+                    parts=tuple(step["parts"]),
+                    path=tuple(Move(seg["direction"], seg["distance_mm"]) for seg in step["path"]),
+                    fit_clearance_mm=step.get("fit_clearance_mm"),
+                )
+                for step in assembly_raw.get("steps", ())
+            ),
+            fit_clearance_mm=assembly_raw.get("fit_clearance_mm", 0.0),
+        )
+        fasteners = tuple(
+            Fastener(
+                id=item["id"],
+                base=item["base"],
+                clamp=tuple(item["clamp"]),
+                direction=item["direction"],
+                center=tuple(item["center"]),
+                seat_mm=item["seat_mm"],
+                joint_mm=item["joint_mm"],
+                screw=Screw(**item["screw"]),
+                through_mm=item["through_mm"],
+                anchor=(
+                    SelfTapping(item["anchor"]["pilot_mm"])
+                    if item["anchor"]["kind"] == "self_tapping"
+                    else Insert(item["anchor"]["hole_mm"], item["anchor"]["length_mm"])
+                ),
+                min_engagement_mm=item["min_engagement_mm"],
+                min_boss_wall_mm=item["min_boss_wall_mm"],
+                release=Release(item["release"].get("after_step")) if "release" in item else None,
+                clamp_keepouts=tuple(item.get("clamp_keepouts", ())),
+            )
+            for item in data.get("fasteners", ())
+        )
+        materials = tuple(
+            Material(
+                id=item["id"],
+                name=item["name"],
+                source=item["source"],
+                allowable_strain=item.get("allowable_strain"),
+                elastic=Elastic(**item["elastic"]) if "elastic" in item else None,
+                allowable_stress_mpa=item.get("allowable_stress_mpa"),
+                interlayer_allowable_stress_mpa=item.get("interlayer_allowable_stress_mpa"),
+                thermal_conductivity_w_per_mk=item.get("thermal_conductivity_w_per_mk"),
+                density_kg_per_m3=item.get("density_kg_per_m3"),
+                thermal_expansion_per_k=item.get("thermal_expansion_per_k"),
+            )
+            for item in data.get("materials", ())
+        )
+        snap_fits = tuple(SnapFit(**item) for item in data.get("snap_fits", ()))
+        connectors = tuple(
+            Connector(
+                id=item["id"],
+                part=item["part"],
+                opening=item["opening"],
+                sweep=item["sweep"],
+                plug_mm=tuple(item["plug_mm"]),
+                clearance_mm=item["clearance_mm"],
+                source=PlugSource(**item["source"]),
+            )
+            for item in data.get("connectors", ())
+        )
+        joints = tuple(
+            Joint(
+                id=item["id"],
+                part=item["part"],
+                base=item["base"],
+                kind=(
+                    RevoluteJoint(
+                        axis=item["kind"]["axis"],
+                        pivot=tuple(item["kind"]["pivot"]),
+                        range_deg=tuple(item["kind"]["range_deg"]),
+                        contact_radius_mm=item["kind"].get("contact_radius_mm"),
+                    )
+                    if item["kind"]["kind"] == "revolute"
+                    else PrismaticJoint(
+                        direction=item["kind"]["direction"],
+                        range_mm=tuple(item["kind"]["range_mm"]),
+                    )
+                ),
+                clearance_mm=item.get("clearance_mm", 0.0),
+            )
+            for item in data.get("joints", ())
+        )
+        strap_holes = tuple(
+            StrapHole(
+                id=item["id"],
+                part=item["part"],
+                axis=item["axis"],
+                center=tuple(item["center"]),
+                bore_mm=item["bore_mm"],
+                span=tuple(item["span"]),
+                pull_direction=item["pull_direction"],
+                pull_newtons=item["pull_newtons"],
+                safety_factor=item["safety_factor"],
+            )
+            for item in data.get("strap_holes", ())
+        )
+        tolerances = tuple(
+            ToleranceFit(
+                id=item["id"],
+                part=item["part"],
+                mate=item.get("mate"),
+                part_is_outer=item.get("part_is_outer", True),
+                nominal_dimension_mm=item["nominal_dimension_mm"],
+                nominal_gap_mm=item["nominal_gap_mm"],
+                part_tolerance_mm=item["part_tolerance_mm"],
+                mate_tolerance_mm=item["mate_tolerance_mm"],
+                min_gap_mm=item["min_gap_mm"],
+                max_gap_mm=item.get("max_gap_mm"),
+                reference_temperature_c=item.get("reference_temperature_c"),
+                operating_temperature_c=item.get("operating_temperature_c"),
+                thermal_case=item.get("thermal_case"),
+                mate_thermal_expansion_per_k=item.get("mate_thermal_expansion_per_k"),
+                source=item["source"],
+            )
+            for item in data.get("tolerances", ())
+        )
+        analyses_raw = data.get("analyses", {})
+        analyses = Analyses(
+            structural=tuple(
+                StructuralCase(
+                    id=case["id"],
+                    part=case["part"],
+                    supports=tuple(_region_from_dict(r) for r in case["supports"]),
+                    forces=tuple(
+                        Force(_region_from_dict(f["region"]), tuple(f["newtons"]))
+                        for f in case.get("forces", ())
+                    ),
+                    safety_factor=case["safety_factor"],
+                    max_deflection_mm=case.get("max_deflection_mm"),
+                    voxel_mm=case.get("voxel_mm"),
+                    acceleration_m_per_s2=(
+                        tuple(case["acceleration_m_per_s2"]) if "acceleration_m_per_s2" in case else None
+                    ),
+                    thermal_case=case.get("thermal_case"),
+                    reference_temperature_c=case.get("reference_temperature_c"),
+                )
+                for case in analyses_raw.get("structural", ())
+            ),
+            thermal=tuple(
+                ThermalCase(
+                    id=case["id"],
+                    part=case["part"],
+                    max_temperature_c=case["max_temperature_c"],
+                    heat_inputs=tuple(
+                        HeatInput(_region_from_dict(h["region"]), h["watts"])
+                        for h in case.get("heat_inputs", ())
+                    ),
+                    fixed_temperatures=tuple(
+                        FixedTemperature(_region_from_dict(t["region"]), t["celsius"])
+                        for t in case.get("fixed_temperatures", ())
+                    ),
+                    convection=tuple(
+                        Convection(_region_from_dict(c["region"]), c["h_w_per_m2k"], c["ambient_c"])
+                        for c in case.get("convection", ())
+                    ),
+                    voxel_mm=case.get("voxel_mm"),
+                )
+                for case in analyses_raw.get("thermal", ())
+            ),
+            modal=tuple(
+                ModalCase(
+                    id=case["id"],
+                    part=case["part"],
+                    supports=tuple(_region_from_dict(r) for r in case["supports"]),
+                    min_frequency_hz=case["min_frequency_hz"],
+                    excitation_hz=tuple(case.get("excitation_hz", ())),
+                    min_resonance_margin=case.get("min_resonance_margin"),
+                    voxel_mm=case.get("voxel_mm"),
+                )
+                for case in analyses_raw.get("modal", ())
+            ),
+            stability=tuple(
+                StabilityCase(
+                    id=case["id"],
+                    parts=tuple(case["parts"]),
+                    min_tip_angle_deg=case["min_tip_angle_deg"],
+                    down=case.get("down", "minus_z"),
+                    payloads=tuple(
+                        Payload(p["id"], p["mass_g"], tuple(p["center"]))
+                        for p in case.get("payloads", ())
+                    ),
+                    voxel_mm=case.get("voxel_mm"),
+                )
+                for case in analyses_raw.get("stability", ())
+            ),
+        )
+        policy_raw = data["policy"]
+        policy = Policy(
+            min_feature_mm=policy_raw["min_feature_mm"],
+            mesh_volume_tolerance=policy_raw["mesh_volume_tolerance"],
+            voxel_mm=policy_raw["voxel_mm"],
+            min_neck_mm=policy_raw["min_neck_mm"],
+            required=tuple(policy_raw["required"]),
+        )
+        return cls(
+            parts=parts,
+            keepouts=keepouts,
+            policy=policy,
+            schema_version=data["schema_version"],
+            units=data["units"],
+            assembly=assembly,
+            sweeps=sweeps,
+            fasteners=fasteners,
+            materials=materials,
+            snap_fits=snap_fits,
+            connectors=connectors,
+            analyses=analyses,
+            joints=joints,
+            strap_holes=strap_holes,
+            tolerances=tolerances,
+        )
 
     def to_json(self) -> str:
         data = _expand_access(_without_unset(asdict(self)))

@@ -24,8 +24,10 @@ import tempfile
 from typing import Any
 
 import cadquery as cq
+from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+from OCP.BRepExtrema import BRepExtrema_DistShapeShape
 from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
-from OCP.gp import gp_Vec
+from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
 
 from . import _native, worker
 from .cache import Cache
@@ -65,7 +67,7 @@ REJECTED_FILES = ("report.json", FIGURES_DIR)
 GEOMETRY_RULES = (
     "valid_solid", "single_solid", "keepout_clearance", "access_clearance", "part_interference",
     "disassembly_path", "disassembly_separation", "fastener_fit", "snap_fit", "fastener_release",
-    "connector_fit",
+    "connector_fit", "mechanism_motion", "strap_strength", "dimensional_tolerance",
 )
 # ネジの頭の座面として、座面からclamp側へ材料を要求する深さ。単位はmm。clampが薄ければその厚みまでとする。
 BEARING_DEPTH_MM = 0.5
@@ -82,10 +84,15 @@ MESH_RULES = ("mesh_manifold", "mesh_volume")
 # IRから直接rasterizeして判定する。backendのtopologyに依存しない。
 VOXEL_RULES = (
     "final_wall_thickness", "neck_section", "closed_cavity", "support_free", "resin_drain", "resin_suction",
-    "milling_reach", "milling_corner", "mold_undercut", "mold_thick_wall", "mold_draft",
+    "milling_reach", "milling_corner", "mold_undercut", "mold_thick_wall", "mold_draft", "print_feasibility",
 )
-# 解析ケースの線形弾性と定常熱伝導。IRから直接rasterizeして解く。IRのcaseの種類との対応。
-ANALYSIS_RULES = {"strength": "structural", "thermal": "thermal"}
+# 解析ケースの線形弾性、定常熱伝導、固有振動数、転倒安定性。IRから直接rasterizeして解く。IRのcaseの種類との対応。
+ANALYSIS_RULES = {
+    "strength": "structural",
+    "thermal": "thermal",
+    "modal": "modal",
+    "stability": "stability",
+}
 AXES = "xyz"
 # 各軸の負側・正側の面名。indexは軸番号に対応する。
 NEGATIVE_FACES = ("minus_x", "minus_y", "minus_z")
@@ -108,6 +115,9 @@ def _aabb(shape: dict) -> tuple[list[float], list[float]]:
         if shape["kind"] == "fillet":
             far = _fillet_far(shape, slot)
             low[index], high[index] = sorted((shape["edge"][slot], far))
+        elif shape["kind"] == "chamfer":
+            far = _chamfer_far(shape, slot)
+            low[index], high[index] = sorted((shape["edge"][slot], far))
         else:
             low[index] = shape["center"][slot] - shape["radius"]
             high[index] = shape["center"][slot] + shape["radius"]
@@ -118,6 +128,12 @@ def _fillet_far(shape: dict, slot: int) -> float:
     """filletの正方形の、辺と反対側の座標。"""
     sign = 1.0 if shape["toward"][slot].startswith("plus") else -1.0
     return shape["edge"][slot] + sign * shape["radius"]
+
+
+def _chamfer_far(shape: dict, slot: int) -> float:
+    """chamferの直角三角形の、辺からtoward側へ離れた頂点の座標。"""
+    sign = 1.0 if shape["toward"][slot].startswith("plus") else -1.0
+    return shape["edge"][slot] + sign * shape["distances"][slot]
 
 
 def _solid(shape: dict) -> cq.Shape:
@@ -133,6 +149,22 @@ def _solid(shape: dict) -> cq.Shape:
             "span": shape["span"],
         })
         return square.cut(cylinder)
+    if shape["kind"] == "chamfer":
+        # 軸に垂直な平面上の直角三角形を軸方向に押し出す。OCCTの辺の選択は使わない。
+        axis = AXES.index(shape["axis"])
+        plane = _perpendicular(axis)
+        p0 = [0.0, 0.0, 0.0]
+        p0[axis] = shape["span"][0]
+        p0[plane[0]], p0[plane[1]] = shape["edge"]
+        p1, p2 = list(p0), list(p0)
+        p1[plane[0]] = _chamfer_far(shape, 0)
+        p2[plane[1]] = _chamfer_far(shape, 1)
+        wire = cq.Wire.makePolygon([cq.Vector(*p0), cq.Vector(*p1), cq.Vector(*p2), cq.Vector(*p0)])
+        face = cq.Face.makeFromWires(wire)
+        solid = _prism(face, _vector(axis, shape["span"][1] - shape["span"][0]))[0]
+        if solid.Volume() < 0.0:
+            solid = cq.Solid.cast(solid.wrapped.Reversed())
+        return solid
     axis = AXES.index(shape["axis"])
     origin, direction = [0.0] * 3, [0.0] * 3
     origin[axis] = shape["span"][0]
@@ -584,8 +616,25 @@ def _fastener_checks(data: dict, shapes: dict[str, cq.Shape], progress: Progress
             for part_id in fastener["clamp"][1:]:
                 clamp = clamp.fuse(shapes[part_id])
             through = fastener["through_mm"]
-            overlap, located = _intersection(cylinder(through, seat, joint), clamp)
-            record("through", overlap <= VOLUME_TOLERANCE, f"clamp material inside the {through} mm through hole: {overlap:.9g} mm³", located)
+            passage: cq.Shape = cylinder(through, seat, joint)
+            axis_index = AXES.index(direction[-1])
+            bounds = clamp.BoundingBox()
+            clamp_entry = (
+                (bounds.xmin, bounds.ymin, bounds.zmin)[axis_index]
+                if sign > 0.0
+                else (bounds.xmax, bounds.ymax, bounds.zmax)[axis_index]
+            )
+            recessed = sign * (seat - clamp_entry) > LENGTH_TOLERANCE
+            if recessed:
+                # 座面がclampの内部へ沈む場合 (座ぐり)、頭の外径の経路にもclampの材料がないことを確かめる。
+                passage = passage.fuse(cylinder(screw["head_mm"], clamp_entry - sign * 1.0, seat))
+            overlap, located = _intersection(passage, clamp)
+            label = (
+                f"clamp material inside the {through} mm through hole and {screw['head_mm']} mm head pocket"
+                if recessed
+                else f"clamp material inside the {through} mm through hole"
+            )
+            record("through", overlap <= VOLUME_TOLERANCE, f"{label}: {overlap:.9g} mm³", located)
             depth = min(BEARING_DEPTH_MM, sign * (joint - seat))
             passed, fraction, located = filled(through, screw["head_mm"], seat, seat + sign * depth, clamp)
             record("bearing", passed, f"{fraction:.6%} of the ring between {through} and {screw['head_mm']} mm, {depth:.6g} mm under the head, is clamp material", located)
@@ -628,6 +677,202 @@ def _fastener_checks(data: dict, shapes: dict[str, cq.Shape], progress: Progress
                 "rule": "fastener_fit", "target": f"{fastener_id}/boss_wall", "status": "not_evaluated",
                 "message": "the screw does not reach past the joint; no bore span to evaluate",
             })
+    return checks
+
+
+def _rotate_shape(shape: cq.Shape, axis_idx: int, pivot: Sequence[float], angle_deg: float) -> cq.Shape:
+    """軸平行の回転軸 (axis_idx, pivot) 周りにangle_deg度だけB-Repを剛体回転させる。"""
+    if abs(angle_deg) <= 1e-12:
+        return shape
+    plane = _perpendicular(axis_idx)
+    origin = [0.0, 0.0, 0.0]
+    origin[plane[0]], origin[plane[1]] = float(pivot[0]), float(pivot[1])
+    direction = [0.0, 0.0, 0.0]
+    direction[axis_idx] = 1.0
+    trsf = gp_Trsf()
+    trsf.SetRotation(gp_Ax1(gp_Pnt(*origin), gp_Dir(*direction)), math.radians(angle_deg))
+    maker = BRepBuilderAPI_Transform(shape.wrapped, trsf, True)
+    return cq.Shape.cast(maker.Shape())
+
+
+def _min_distance(a: cq.Shape, b: cq.Shape) -> float:
+    dist = BRepExtrema_DistShapeShape(a.wrapped, b.wrapped)
+    if not dist.IsDone() or dist.NbSolution() == 0:
+        return math.inf
+    return float(dist.Value())
+
+
+def _joint_checks(data: dict, shapes: dict[str, cq.Shape], progress: Progress) -> list[dict]:
+    """回転関節 (Revolute) と並進関節 (Prismatic) の全可動域における干渉・噛み込み・軸受係合・動作隙間を検査する。"""
+    parts_by_id = {part["id"]: part for part in data["parts"]}
+    checks: list[dict] = []
+    for joint in data.get("joints", ()):
+        jid = joint["id"]
+        part_id = joint["part"]
+        base_id = joint["base"]
+        clearance = float(joint.get("clearance_mm", 0.0))
+        kind = joint["kind"]
+        progress(f"joint {jid} ({kind['kind']})")
+
+        moving = shapes[part_id]
+        for keepout in data["keepouts"]:
+            if keepout.get("attached_to") == part_id:
+                moving = moving.fuse(_solid(keepout["shape"]))
+        obstacles: dict[str, cq.Shape] = {
+            other_id: shape for other_id, shape in shapes.items() if other_id != part_id
+        }
+        for keepout in data["keepouts"]:
+            if keepout.get("attached_to") != part_id:
+                obstacles[f"keepout:{keepout['id']}"] = _solid(keepout["shape"])
+
+        if kind["kind"] == "revolute":
+            axis_name = kind["axis"]
+            axis_idx = AXES.index(axis_name)
+            pivot = kind["pivot"]
+            min_deg, max_deg = float(kind["range_deg"][0]), float(kind["range_deg"][1])
+            contact_r = kind.get("contact_radius_mm")
+
+            b_part = shapes[part_id].BoundingBox()
+            b_base = shapes[base_id].BoundingBox()
+            span_lo = min((b_part.xmin, b_part.ymin, b_part.zmin)[axis_idx], (b_base.xmin, b_base.ymin, b_base.zmin)[axis_idx]) - 1.0
+            span_hi = max((b_part.xmax, b_part.ymax, b_part.zmax)[axis_idx], (b_base.xmax, b_base.ymax, b_base.zmax)[axis_idx]) + 1.0
+
+            if contact_r is not None:
+                barrel = _solid({
+                    "kind": "cylinder", "axis": axis_name, "center": pivot,
+                    "radius": float(contact_r), "span": [span_lo, span_hi],
+                })
+                part_eng = _overlap(shapes[part_id], barrel)
+                base_eng = _overlap(shapes[base_id], barrel)
+                engaged = part_eng > VOLUME_TOLERANCE and base_eng > VOLUME_TOLERANCE
+                checks.append(_check(
+                    "mechanism_motion",
+                    f"{jid}/bearing",
+                    engaged,
+                    f"hinge barrel Ø{2.0 * float(contact_r):.3g} mm around {axis_name}={pivot}: "
+                    f"{part_id} {part_eng:.6g} mm³, {base_id} {base_eng:.6g} mm³",
+                    () if engaged else _boxes(barrel),
+                ))
+
+            step_count = max(2, math.ceil((max_deg - min_deg) / 5.0))
+            raw_angles = [min_deg + (max_deg - min_deg) * (k / step_count) for k in range(step_count + 1)] + [0.0]
+            angles: list[float] = []
+            for ang in sorted(raw_angles):
+                if not angles or abs(ang - angles[-1]) > 1e-6:
+                    angles.append(ang)
+
+            jam_info: tuple[float, str, float, Located] | None = None
+            for deg in angles:
+                posed = _rotate_shape(moving, axis_idx, pivot, deg)
+                for obs_name, obs_shape in obstacles.items():
+                    overlap, located = _intersection(posed, obs_shape)
+                    if overlap > VOLUME_TOLERANCE:
+                        jam_info = (deg, obs_name, overlap, located)
+                        break
+                if jam_info is not None:
+                    break
+
+            if jam_info is None:
+                checks.append(_check(
+                    "mechanism_motion",
+                    f"{jid}/motion",
+                    True,
+                    f"revolute {min_deg:g}..{max_deg:g} deg ({len(angles)} poses) around {axis_name}={pivot} is collision-free",
+                ))
+            else:
+                jam_deg, obs_name, overlap, located = jam_info
+                checks.append(_check(
+                    "mechanism_motion",
+                    f"{jid}/motion",
+                    False,
+                    f"revolute {part_id} jams against {obs_name} at {jam_deg:.1f} deg "
+                    f"(range {min_deg:g}..{max_deg:g} deg, overlap {overlap:.9g} mm³)",
+                    located,
+                ))
+
+            if clearance > 0.0:
+                if jam_info is not None:
+                    checks.append(_check(
+                        "mechanism_motion",
+                        f"{jid}/clearance",
+                        False,
+                        f"running clearance {clearance} mm violated by collision at {jam_info[0]:.1f} deg",
+                        jam_info[3],
+                    ))
+                else:
+                    probe_body = moving
+                    if contact_r is not None:
+                        mask_cyl = _solid({
+                            "kind": "cylinder", "axis": axis_name, "center": pivot,
+                            "radius": float(contact_r) + clearance + 0.05, "span": [span_lo, span_hi],
+                        })
+                        probe_body = moving.cut(mask_cyl)
+                    if not probe_body.Solids():
+                        checks.append(_check(
+                            "mechanism_motion",
+                            f"{jid}/clearance",
+                            True,
+                            f"entire moving body lies within bearing zone Ø{2.0 * float(contact_r):.3g} mm",
+                        ))
+                    else:
+                        clr_steps = max(2, math.ceil((max_deg - min_deg) / 15.0))
+                        clr_angles = sorted({
+                            round(min_deg + (max_deg - min_deg) * (k / clr_steps), 6)
+                            for k in range(clr_steps + 1)
+                        } | {0.0})
+                        worst_gap = math.inf
+                        worst_pose = (0.0, base_id)
+                        for deg in clr_angles:
+                            posed_probe = _rotate_shape(probe_body, axis_idx, pivot, deg)
+                            for obs_name, obs_shape in obstacles.items():
+                                gap = _min_distance(posed_probe, obs_shape)
+                                if gap < worst_gap:
+                                    worst_gap = gap
+                                    worst_pose = (deg, obs_name)
+                        ok_clr = worst_gap >= clearance - LENGTH_TOLERANCE
+                        checks.append(_check(
+                            "mechanism_motion",
+                            f"{jid}/clearance",
+                            ok_clr,
+                            f"minimum running clearance {worst_gap:.4g} mm against {worst_pose[1]} at {worst_pose[0]:.1f} deg "
+                            f"(required ≥ {clearance} mm)",
+                            () if ok_clr else _boxes(_rotate_shape(probe_body, axis_idx, pivot, worst_pose[0])),
+                        ))
+        else:
+            direction = kind["direction"]
+            axis_idx = AXES.index(direction[-1])
+            sign = 1.0 if direction.startswith("plus") else -1.0
+            r_min, r_max = float(kind["range_mm"][0]), float(kind["range_mm"][1])
+            start_offset = [0.0, 0.0, 0.0]
+            start_offset[axis_idx] = sign * r_min
+            travel = sign * (r_max - r_min)
+            features = parts_by_id[part_id]["features"]
+            shifted = moving.translate(cq.Vector(*start_offset))
+            expanded = _laterally_expanded(shifted, axis_idx, clearance, features, start_offset)
+            envelope = _swept(expanded, axis_idx, travel, _split_coordinates(features, axis_idx, start_offset))
+            blocking = {
+                obs_name: _intersection(envelope, obs_shape)
+                for obs_name, obs_shape in obstacles.items()
+            }
+            blocking = {k: v for k, v in blocking.items() if v[0] > VOLUME_TOLERANCE}
+            if not blocking:
+                checks.append(_check(
+                    "mechanism_motion",
+                    f"{jid}/motion",
+                    True,
+                    f"prismatic travel [{r_min:g}, {r_max:g}] mm along {direction} with clearance {clearance} mm is clear",
+                ))
+            else:
+                details = ", ".join(f"{name} ({vol:.9g} mm³)" for name, (vol, _) in blocking.items())
+                located = [loc for _, locs in blocking.values() for loc in locs]
+                checks.append(_check(
+                    "mechanism_motion",
+                    f"{jid}/motion",
+                    False,
+                    f"prismatic {part_id} travel [{r_min:g}, {r_max:g}] mm along {direction} "
+                    f"(clearance {clearance} mm) hits {details}",
+                    located,
+                ))
     return checks
 
 
@@ -745,7 +990,8 @@ def _voxel_checks(data: dict, cache: Cache | None, progress: Progress) -> list[d
             {
                 **data, "parts": [part], "keepouts": [], "sweeps": [],
                 "assembly": {"fit_clearance_mm": 0.0, "steps": []}, "fasteners": [], "snap_fits": [],
-                "connectors": [], "analyses": {"structural": [], "thermal": []},
+                "connectors": [], "joints": [], "strap_holes": [], "tolerances": [],
+                "analyses": {"structural": [], "thermal": []},
             },
             allow_nan=False,
         )
@@ -774,26 +1020,46 @@ def _analyses(data: dict, cache: Cache | None, progress: Progress) -> tuple[list
             })
             continue
         for case in cases:
-            part = next(p for p in data["parts"] if p["id"] == case["part"])
+            if kind == "stability":
+                part_ids = set(case["parts"])
+                case_parts = [p for p in data["parts"] if p["id"] in part_ids]
+                target_label = ", ".join(case["parts"])
+            else:
+                case_parts = [next(p for p in data["parts"] if p["id"] == case["part"])]
+                target_label = f"part {case['part']}"
+            coupled_thermal = (
+                [t for t in analyses.get("thermal", ()) if t["id"] == case["thermal_case"]]
+                if kind == "structural" and "thermal_case" in case
+                else []
+            )
             payload = {
-                "kind": kind, "case": case, "part": part, "materials": data["materials"],
-                "fasteners": data["fasteners"], "keepouts": data["keepouts"],
-                "connectors": data["connectors"], "policy": data["policy"],
+                "kind": kind, "case": case, "parts": case_parts, "coupled_thermal": coupled_thermal,
+                "materials": data["materials"], "fasteners": data["fasteners"],
+                "keepouts": data["keepouts"], "connectors": data["connectors"],
+                "policy": data["policy"],
             }
             key = "" if cache is None else cache.key("analysis", payload)
             content = None if cache is None else cache.get(key)
             if content is not None:
                 progress(f"{kind} case {case['id']}: analysis reused")
             else:
-                progress(f"{kind} case {case['id']}: analysis of part {part['id']}")
-                other = "thermal" if kind == "structural" else "structural"
-                single = json.dumps({**data, "analyses": {kind: [case], other: []}}, allow_nan=False)
+                progress(f"{kind} case {case['id']}: analysis of {target_label}")
+                single_analyses: dict[str, list[dict]] = {
+                    "structural": [], "thermal": [], "modal": [], "stability": [],
+                }
+                single_analyses[kind] = [case]
+                if coupled_thermal:
+                    single_analyses["thermal"] = coupled_thermal
+                single = json.dumps(
+                    {**data, "tolerances": [], "analyses": single_analyses},
+                    allow_nan=False,
+                )
                 content = _native.evaluate_analyses(single).encode()
                 if cache is not None:
                     cache.put(key, content)
             result = json.loads(content)
-            checks += result["checks"]
-            fields += result["fields"]
+            checks += [c for c in result["checks"] if c["rule"] == rule]
+            fields += [f for f in result["fields"] if f["case"] == case["id"]]
     return checks, fields
 
 
@@ -852,6 +1118,9 @@ def _build(model_json: str, cache: Cache | None, progress: Progress) -> Build:
         # コネクタ開口の寸法の整合もIRの寸法だけで決まる。
         geometry += json.loads(_native.evaluate_connectors(model_json))
         geometry += _snap_checks(data, shapes, snaps, progress)
+        geometry += _joint_checks(data, shapes, progress)
+        geometry += json.loads(_native.evaluate_strap_holes(model_json))
+        geometry += json.loads(_native.evaluate_tolerances(model_json))
         for rule in GEOMETRY_RULES:
             if not any(c["rule"] == rule for c in geometry):
                 geometry.append(_check(rule, "model", True, "no applicable declared targets"))
@@ -887,15 +1156,18 @@ def write_projection_figures(result: Build, directory: str | Path, *, overview: 
     return write_projections(_drawable(result), result.report["checks"], directory, keepouts, overview)
 
 
-def write_viewer_figure(
-    result: Build, path: str | Path, *, title: str | None = None, checks: list[dict] | None = None,
-) -> Path:
-    """buildの結果について、部品、keepout、checkを埋め込んだ3D viewerのHTMLをpathへ書く。
+def render_viewer_figure(
+    result: Build,
+    *,
+    title: str | None = None,
+    checks: list[dict] | None = None,
+    lint: Sequence[dict] = (),
+    live_reload: bool = False,
+    revision: int | None = None,
+) -> str:
+    """buildの結果から3D viewerのHTML文字列を生成する。"""
+    from .viewer import render_viewer
 
-    checksを与えるとbuildのreportの代わりに埋め込む。exportがmeshの検査を加えたreportで
-    書き直すために使う。描ける部品がない場合 (backendの例外、材料の残らない部品) も、
-    checkの一覧は表示できるため書く。
-    """
     data = json.loads(result.model_json)
     keepouts = [(keepout["id"], _aabb(keepout["shape"])) for keepout in data["keepouts"]]
     name = title or "TypedSolid: " + ", ".join(part["id"] for part in data["parts"])
@@ -903,8 +1175,6 @@ def write_viewer_figure(
     shapes = _drawable(result)
     diagonal = max((shape.BoundingBox().DiagonalLength for shape in shapes.values()), default=1.0)
     parts = [_mesh_part(part_id, shape, TESSELLATION_RATIO * diagonal) for part_id, shape in shapes.items()]
-    # 分布は部品meshの頂点ごとに、最も近い表面の解析cellの値を持つ。分布を持つ部品は、値を頂点
-    # からの線形補間で表せない三角形を細分する。値が一様な所の三角形は大きいまま残す。
     parts = [_refined(part, [f for f in result.fields if f["part"] == part.id]) for part in parts]
     overlays = [
         field_overlay(part.id, distribution, *_native.sample_field(json.dumps(distribution), part.positions))
@@ -912,7 +1182,27 @@ def write_viewer_figure(
         for distribution in result.fields
         if distribution["part"] == part.id
     ]
-    return write_viewer(parts, embedded, path, keepouts, name, overlays)
+    return render_viewer(parts, embedded, keepouts, name, overlays, lint=lint, live_reload=live_reload, revision=revision)
+
+
+def write_viewer_figure(
+    result: Build,
+    path: str | Path,
+    *,
+    title: str | None = None,
+    checks: list[dict] | None = None,
+    lint: Sequence[dict] = (),
+) -> Path:
+    """buildの結果について、部品、keepout、checkを埋め込んだ3D viewerのHTMLをpathへ書く。
+
+    checksを与えるとbuildのreportの代わりに埋め込む。exportがmeshの検査を加えたreportで
+    書き直すために使う。描ける部品がない場合 (backendの例外、材料の残らない部品) も、
+    checkの一覧は表示できるため書く。
+    """
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(render_viewer_figure(result, title=title, checks=checks, lint=lint), encoding="utf-8")
+    return target
 
 
 def _refined(part: MeshPart, fields: list[dict]) -> MeshPart:

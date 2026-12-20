@@ -50,8 +50,11 @@ class EnclosureEndToEndTests(unittest.TestCase):
             applicable = [c for c in checks if c["rule"] == rule]
             self.assertTrue(applicable, rule)
             self.assertTrue(all(c["status"] == "pass" for c in applicable), applicable)
-        self.assertEqual({c["rule"] for c in checks if c["status"] == "not_evaluated"}, {"strength", "thermal"})
-        self.assertIn("Unevaluated: strength, thermal", self.result.stdout)
+        self.assertEqual(
+            {c["rule"] for c in checks if c["status"] == "not_evaluated"},
+            {"strength", "thermal", "modal", "stability"},
+        )
+        self.assertIn("Unevaluated: strength, thermal, modal, stability", self.result.stdout)
 
     def test_step_matches_the_design(self):
         shape = cq.importers.importStep(str(self.output / "electronics_enclosure.step")).val()

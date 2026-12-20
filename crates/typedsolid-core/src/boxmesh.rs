@@ -38,6 +38,10 @@ impl Block {
         std::array::from_fn(|axis| self.high[axis] - self.low[axis])
     }
 
+    pub(crate) fn volume(&self) -> f64 {
+        self.size().into_iter().product()
+    }
+
     pub(crate) fn centre(&self) -> [f64; 3] {
         std::array::from_fn(|axis| (self.low[axis] + self.high[axis]) / 2.0)
     }

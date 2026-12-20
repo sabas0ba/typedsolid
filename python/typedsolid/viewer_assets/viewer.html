@@ -14,10 +14,11 @@
   <section class="stage">
     <canvas id="view" aria-label="3D view of the parts and the reported locations"></canvas>
     <p id="no-webgl" class="notice" hidden>WebGL is not available in this browser. The check list is still shown.</p>
-    <p class="hint">drag: rotate · right drag or shift+drag: pan · wheel or pinch: zoom · click a red box: select its check</p>
+    <p class="hint">drag: rotate · right/shift+drag: pan · wheel: zoom · click red box: select · keys: 1-4 views, x/y/z section, r reset, / search</p>
   </section>
   <aside class="panel">
     <h1 id="title"></h1>
+    <div id="summary" class="summary"></div>
     <section>
       <h2>Checks <span id="check-count" class="muted"></span></h2>
       <div class="controls">
@@ -40,6 +41,10 @@
       </div>
       <ul id="checks" class="checks"></ul>
     </section>
+    <section id="lint-section" hidden>
+      <h2>Lint <span id="lint-count" class="muted"></span></h2>
+      <ul id="lint-list" class="lint-list"></ul>
+    </section>
     <section>
       <h2>Parts</h2>
       <ul id="parts" class="parts"></ul>
@@ -56,7 +61,7 @@
       <div id="field-legend" class="field-legend"></div>
     </section>
     <section>
-      <h2>Section <span id="clip-label" class="muted"></span></h2>
+      <h2>Section &amp; View <span id="clip-label" class="muted"></span></h2>
       <div class="controls">
         <select id="clip-axis" aria-label="section axis">
           <option value="">off</option>
@@ -67,7 +72,13 @@
         <input id="clip-value" type="range" aria-label="section position">
         <label><input id="clip-flip" type="checkbox"> keep the other side</label>
       </div>
-      <button id="reset-view" type="button">reset view</button>
+      <div class="controls">
+        <button id="view-iso" type="button">iso</button>
+        <button id="view-top" type="button">top</button>
+        <button id="view-front" type="button">front</button>
+        <button id="view-right" type="button">right</button>
+        <button id="reset-view" type="button">reset view</button>
+      </div>
     </section>
     <p class="legend">red: reported location · green: keepout (without clearance) · hatched: section cut face</p>
   </aside>

@@ -4,9 +4,21 @@ export PYO3_PYTHON := $(CURDIR)/.venv/bin/python
 export VIRTUAL_ENV := $(CURDIR)/.venv
 export TMPDIR := $(CURDIR)/.work/tmp
 
-.PHONY: check rust-check python-build python-test js-test viewer-image viewer-check example clean-cache fmt audit
+.PHONY: check lint rust-check python-build python-test js-test viewer-image viewer-check example clean-cache fmt audit
 
-check: rust-check js-test python-test
+check: rust-check js-test python-test lint
+
+lint: python-build
+	cargo fmt --all -- --check
+	cargo clippy --workspace --all-targets --locked -- -D warnings
+	python -m py_compile python/typedsolid/*.py examples/*.py scripts/*.py tests/*.py
+	python -m typedsolid lint examples/board_tray.py
+	python -m typedsolid lint examples/electronics_enclosure.py --strict
+	python -m typedsolid lint examples/pi4_enclosure.py --strict
+	python -m typedsolid lint examples/bracket_analysis.py --strict
+	python -m typedsolid lint examples/uno_r4_enclosure.py --strict
+	python -m typedsolid lint examples/desk_organizer.py --strict
+	python -m typedsolid lint examples/smart_actuator_case.py --strict
 
 rust-check:
 	mkdir -p .work/tmp

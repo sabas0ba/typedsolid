@@ -218,6 +218,7 @@
       const triangles = core.flatTriangles(core.decodeFloat32(part.positions), indices);
       return {
         id: part.id,
+        bounds: part.bounds,
         colour: PART_COLOURS[index % PART_COLOURS.length],
         count: triangles.positions.length / 3,
         positions: buffer(triangles.positions),
@@ -558,6 +559,50 @@
     document.getElementById("clip-label").textContent = state.clip ? `${state.clip.axis} = ${state.clip.value.toFixed(2)} mm` : "off";
   }
 
+  function formatDims(box) {
+    const dims = core.boxDimensions(box);
+    return `${dims.map((d) => Number(d.toFixed(2))).join(" × ")} mm`;
+  }
+
+  function renderSummary() {
+    const box = document.getElementById("summary");
+    box.replaceChildren();
+    const counts = core.summarizeChecks(checks, state.plan);
+    box.append(
+      element("span", { class: "badge pass", text: `${counts.pass} pass` }),
+      element("span", { class: "badge fail", text: `${counts.fail} fail` }),
+      element("span", { class: "badge not_evaluated", text: `${counts.not_evaluated} not eval` }),
+    );
+    if (data.parts.length) {
+      box.append(element("span", { class: "badge", text: formatDims(modelBox) }));
+    }
+    if (data.live_reload) {
+      box.append(element("span", { id: "live-badge", class: "badge live", text: "live watch" }));
+    }
+  }
+
+  function renderLint() {
+    const section = document.getElementById("lint-section");
+    const items = Array.isArray(data.lint) ? data.lint : [];
+    section.hidden = !items.length;
+    if (!items.length) {
+      return;
+    }
+    document.getElementById("lint-count").textContent = `${items.length} issue(s)`;
+    const list = document.getElementById("lint-list");
+    list.replaceChildren();
+    for (const issue of items) {
+      const children = [
+        element("span", { class: "code", text: `${issue.code} (${issue.severity})` }),
+        element("span", { text: `${issue.target}: ${issue.message}` }),
+      ];
+      if (issue.hint) {
+        children.push(element("span", { class: "hint-text", text: issue.hint }));
+      }
+      list.append(element("li", { class: `lint-item ${issue.severity}` }, children));
+    }
+  }
+
   function renderParts() {
     const list = document.getElementById("parts");
     list.replaceChildren();
@@ -570,7 +615,10 @@
       };
       list.append(element("li", {}, [
         swatch,
-        element("span", { class: "part-id", text: part.id }),
+        element("span", { class: "part-id" }, [
+          part.id,
+          part.bounds ? element("span", { class: "part-dims", text: ` (${formatDims(part.bounds)})` }) : "",
+        ]),
         element("label", {}, [element("input", { type: "checkbox", checked: !state.hidden.includes(part.id), onchange: toggle("hidden") }), "shown"]),
         element("label", {}, [element("input", { type: "checkbox", checked: state.ghost.includes(part.id), onchange: toggle("ghost") }), "translucent"]),
       ]));
@@ -707,7 +755,9 @@
   }
 
   function renderPanel() {
+    renderSummary();
     renderControls();
+    renderLint();
     renderParts();
     renderField();
     renderChecks();
@@ -754,9 +804,50 @@
     });
     document.getElementById("clip-value").addEventListener("change", () => renderControls());
     document.getElementById("clip-flip").addEventListener("change", (event) => setState({ clip: { ...state.clip, flip: event.target.checked } }));
+    const applyPreset = (name) => () => {
+      const preset = core.VIEW_PRESETS[name];
+      if (!preset) {
+        return;
+      }
+      pan = [0, 0, 0];
+      setState({ loc: null, yaw: preset.yaw, pitch: preset.pitch, zoom: 1 });
+    };
+    document.getElementById("view-iso").addEventListener("click", applyPreset("iso"));
+    document.getElementById("view-top").addEventListener("click", applyPreset("top"));
+    document.getElementById("view-front").addEventListener("click", applyPreset("front"));
+    document.getElementById("view-right").addEventListener("click", applyPreset("right"));
     document.getElementById("reset-view").addEventListener("click", () => {
       pan = [0, 0, 0];
       setState({ loc: null, yaw: core.DEFAULT_STATE.yaw, pitch: core.DEFAULT_STATE.pitch, zoom: 1 });
+    });
+    window.addEventListener("keydown", (event) => {
+      const tag = event.target && event.target.tagName;
+      if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || event.metaKey || event.ctrlKey || event.altKey) {
+        return;
+      }
+      if (event.key === "/") {
+        event.preventDefault();
+        document.getElementById("filter-text").focus();
+      } else if (event.key === "r") {
+        pan = [0, 0, 0];
+        setState({ loc: null, yaw: core.DEFAULT_STATE.yaw, pitch: core.DEFAULT_STATE.pitch, zoom: 1 });
+      } else if (event.key === "1") {
+        applyPreset("iso")();
+      } else if (event.key === "2") {
+        applyPreset("top")();
+      } else if (event.key === "3") {
+        applyPreset("front")();
+      } else if (event.key === "4") {
+        applyPreset("right")();
+      } else if (core.AXES.includes(event.key)) {
+        const axis = event.key;
+        if (state.clip && state.clip.axis === axis) {
+          setState({ clip: null });
+        } else {
+          const idx = core.AXES.indexOf(axis);
+          setState({ clip: { axis, value: (modelBox.min[idx] + modelBox.max[idx]) / 2, flip: false } });
+        }
+      }
     });
     window.addEventListener("hashchange", () => {
       state = core.parseState(location.hash);
@@ -850,10 +941,43 @@
     }
   }
 
+  function startLiveReload() {
+    if (!data.live_reload || !location.protocol.startsWith("http")) {
+      return;
+    }
+    let currentRevision = data.revision || null;
+    setInterval(async () => {
+      try {
+        const resp = await fetch("/__typedsolid_status", { cache: "no-store" });
+        if (!resp.ok) {
+          return;
+        }
+        const status = await resp.json();
+        const badge = document.getElementById("live-badge");
+        if (status.building && badge) {
+          badge.textContent = "rebuilding...";
+          return;
+        }
+        if (status.error && badge) {
+          badge.textContent = "build error";
+          badge.title = status.error;
+        }
+        if (currentRevision === null) {
+          currentRevision = status.revision;
+        } else if (status.revision !== currentRevision && !status.building) {
+          location.reload();
+        }
+      } catch (_err) {
+        // サーバ停止中は再試行のみ行う。
+      }
+    }, 1000);
+  }
+
   // ---- 起動 ----
 
   document.getElementById("title").textContent = data.title;
   bindControls();
+  startLiveReload();
   if (!gl) {
     document.getElementById("no-webgl").hidden = false;
     renderPanel();

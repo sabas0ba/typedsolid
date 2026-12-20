@@ -149,11 +149,12 @@ def _field_data(overlay: FieldOverlay) -> dict:
 
 def render_viewer(
     parts: Sequence[MeshPart], checks: list[dict], keepouts: Sequence[tuple[str, Box3]] = (),
-    title: str = "TypedSolid", fields: Sequence[FieldOverlay] = (),
+    title: str = "TypedSolid", fields: Sequence[FieldOverlay] = (), *,
+    lint: Sequence[dict] = (), live_reload: bool = False, revision: int | None = None,
 ) -> str:
     """viewerのHTML。partsは三角形を1つ以上持つ部品に限ること。fieldsは部品meshの頂点の順に
     値を持つ分布である。"""
-    data = {
+    data: dict[str, object] = {
         "title": title,
         "units": "mm",
         "parts": [_part_data(part) for part in parts],
@@ -168,6 +169,12 @@ def render_viewer(
             for check in checks
         ],
     }
+    if lint:
+        data["lint"] = list(lint)
+    if live_reload:
+        data["live_reload"] = True
+    if revision is not None:
+        data["revision"] = revision
     values = {
         "TITLE": html.escape(title),
         "STYLE": _embedded("viewer.css"),
@@ -181,10 +188,14 @@ def render_viewer(
 
 def write_viewer(
     parts: Sequence[MeshPart], checks: list[dict], path: str | Path,
-    keepouts: Sequence[tuple[str, Box3]] = (), title: str = "TypedSolid", fields: Sequence[FieldOverlay] = (),
+    keepouts: Sequence[tuple[str, Box3]] = (), title: str = "TypedSolid", fields: Sequence[FieldOverlay] = (), *,
+    lint: Sequence[dict] = (), live_reload: bool = False, revision: int | None = None,
 ) -> Path:
     """viewerのHTMLをpathへ書く。"""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(render_viewer(parts, checks, keepouts, title, fields), encoding="utf-8")
+    target.write_text(
+        render_viewer(parts, checks, keepouts, title, fields, lint=lint, live_reload=live_reload, revision=revision),
+        encoding="utf-8",
+    )
     return target

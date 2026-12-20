@@ -13,6 +13,9 @@ readme = "README.md"
 [project.optional-dependencies]
 cadquery = ["cadquery==2.8.0"]
 
+[project.scripts]
+typedsolid = "typedsolid.cli:main"
+
 [tool.maturin]
 manifest-path = "crates/typedsolid-python/Cargo.toml"
 python-source = "python"

@@ -296,3 +296,12 @@ test("the field view round-trips through the URL fragment", () => {
   assert.equal(invalid.range, null);
   assert.equal(core.formatState(core.parseState("")), "");
 });
+
+test("check summary and box dimensions and camera presets", () => {
+  const counts = core.summarizeChecks(CHECKS, "");
+  assert.deepEqual(counts, { pass: 1, fail: 2, not_evaluated: 1, total: 4 });
+  assert.deepEqual(core.boxDimensions({ min: [1.5, -2, 0], max: [11.5, 8, 5.5] }), [10, 10, 5.5]);
+  assert.deepEqual(core.boxDimensions(null), [0, 0, 0]);
+  assert.deepEqual(core.VIEW_PRESETS.iso, { yaw: 35, pitch: 25 });
+  assert.deepEqual(core.VIEW_PRESETS.top, { yaw: 0, pitch: 89 });
+});

@@ -244,3 +244,77 @@ button {
   background: repeating-linear-gradient(45deg, var(--hatch) 0 2px, transparent 2px 6px);
   border: 1px solid var(--line);
 }
+
+.summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 8px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.badge {
+  padding: 2px 6px;
+  border-radius: 3px;
+  border: 1px solid var(--line);
+  background: #ffffff;
+}
+
+.badge.pass {
+  color: var(--pass);
+  border-color: rgba(46, 125, 50, 0.35);
+}
+
+.badge.fail {
+  color: var(--fail);
+  border-color: rgba(198, 40, 40, 0.35);
+  font-weight: 600;
+}
+
+.badge.not_evaluated {
+  color: var(--not-evaluated);
+}
+
+.badge.live {
+  color: var(--accent);
+  border-color: rgba(31, 95, 168, 0.4);
+}
+
+.part-dims {
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lint-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.lint-item {
+  padding: 4px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.lint-item .code {
+  font-weight: 600;
+  margin-right: 6px;
+}
+
+.lint-item.error .code {
+  color: var(--fail);
+}
+
+.lint-item.warning .code {
+  color: var(--not-evaluated);
+}
+
+.lint-item .hint-text {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
