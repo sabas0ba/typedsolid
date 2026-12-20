@@ -41,7 +41,10 @@ class CadQueryTests(unittest.TestCase):
         self.assertTrue(result.export_allowed, result.report)
         self.assertEqual(len(result.shapes["board_tray"].Solids()), 1)
         # meshはbuildでは評価できない。exportがSTLを書き出してから判定する。
-        self.assertEqual({c["rule"] for c in result.report["checks"] if c["status"] == "not_evaluated"}, {"mesh_manifold", "mesh_volume", "strength", "thermal"})
+        self.assertEqual(
+            {c["rule"] for c in result.report["checks"] if c["status"] == "not_evaluated"},
+            {"mesh_manifold", "mesh_volume", "strength", "thermal", "modal", "stability"},
+        )
 
     def test_disconnected_feature(self):
         result = build(add_feature(block(), Feature("island", Box((20, 0, 0), (25, 5, 5)))))

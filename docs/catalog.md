@@ -4,11 +4,14 @@
 非公式のモデルから写すと、値の根拠が残らない。catalogは公式資料が寸法線として与える値だけを
 持ち、各entryに出典を添える。
 
-## 座標系
+## 座標系と姿勢配置
 
-基板座標系はPCB外形の左下角を原点とし、長辺を+x、短辺を+y、PCB下面をz=0、部品側を+zとする。
-`origin`はこの原点に対応するmodel座標を指す。IRのshapeは軸平行に限られるため、基板も
-同じ向きで置く。回転した配置は扱わない。
+基板座標系はPCB外形の左下角を原点とし、長辺を+x、短辺を+y、PCB下面をz=0、部品側を+zとする。modelへの配置では直角回転 (`turn_deg = 0, 90, 180, 270`) と裏返し (`upside_down = True`) を指定でき、すべての形状と開口を軸平行のまま保つ。
+
+- XY平面では、回転・裏返し後の基板外接boxの最小隅 `(xmin, ymin)` が `(origin[0], origin[1])` に揃う。回転後の外形幅は `board.size_xy(turn_deg)` で取得できる。
+- Z方向では、PCBの基準面 (`z_local = 0`) が `origin[2]` に揃う。`upside_down=False` では `[z0, z0 + height]`、`upside_down=True` (天板裏への吊り下げ等) では `[z0 - height, z0]` を占める。
+- `mount_centers`、`bosses`、`pilot_holes`、`envelope`、`keepout`、`edge_position`、`connector_center` に同じ `turn_deg` / `upside_down` を渡すと座標が一貫して変換され、回転後のコネクタを抜く向きは `board.connector_direction(id, turn_deg=..., upside_down=...)` で得られる。
+- CLIからは `typedsolid catalog` で登録基板一覧、`typedsolid catalog <id> [--json]` で寸法・穴座標・コネクタ位置・出典を確認できる。
 
 ## 登録済みの基板
 

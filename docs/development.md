@@ -39,17 +39,42 @@ make check
 
 `scripts/bootstrap-node.sh`はnodejs.orgの公式tarballのSHA-256を照合し、Node.jsを`.work/node`にだけ置く。3D viewerのJavaScriptを`node:test`で検査するためだけに使い、npmのpackageは入れない。既存のNode.js (22以上) を使う場合は省略できる。既存のrustupを使う場合はbootstrapを省略できる。`rust-toolchain.toml`の固定版を使用する。`make`は`.work/toolchain/bin`があれば優先する。Pythonだけの代替ルール実装や、native moduleがない場合の自動fallbackは用意しない。
 
-## 検証
+## 検証と統合CLI
 
 ```bash
 make rust-check    # fmt / clippy / Rust tests
 make js-test       # 3D viewerのJavaScript (node:test)
 make python-test   # native module build / Python integration tests
-make check         # 上の3つ
+make lint          # Rust clippy + Python構文 + 全作例の静的CAD Lint
+make check         # 上の4つを一括実行
 make viewer-check  # 3D viewerをcontainerのChromiumで撮影し、画素を検査する (Dockerが必要)
 make example       # .work/board-tray に出力。既存なら拒否。cacheは.work/cache
 make clean-cache   # 生成cacheを消す
 ```
+
+`maturin develop` 後は統合CLI `typedsolid` (または `.venv/bin/python -m typedsolid`) から検証・Lint・JSON Schema出力・3D Web Viewer起動・STL/STEP出力を一貫して実行できる。対象 `<target>` には `path/to/model.py` (ファイル名と同名のファクトリ、`model()`、または `-> Model` 型注釈の単一関数を自動検出)、`path/to/model.py:factory`、`module:factory`、または正規化済みの `model.json` を指定できる。
+
+```bash
+# CadQueryを読み込まない高速コマンド (数十ミリ秒)
+.venv/bin/typedsolid lint examples/uno_r4_enclosure.py --strict
+.venv/bin/typedsolid orient examples/smart_actuator_case.py
+.venv/bin/typedsolid inspect examples/uno_r4_enclosure.py
+.venv/bin/typedsolid preflight examples/uno_r4_enclosure.py
+.venv/bin/typedsolid catalog arduino_uno_r4_wifi
+.venv/bin/typedsolid schema -o .work/ir-v15.schema.json
+.venv/bin/typedsolid cache clear .work/cache
+
+# 全検査・Web Viewer GUI・成果物出力
+.venv/bin/typedsolid check examples/uno_r4_enclosure.py --cache-dir .work/cache
+.venv/bin/typedsolid check examples/desk_organizer.py --cache-dir .work/cache
+.venv/bin/typedsolid check examples/smart_actuator_case.py --cache-dir .work/cache
+.venv/bin/typedsolid view examples/uno_r4_enclosure.py -o .work/uno-viewer.html --cache-dir .work/cache
+.venv/bin/typedsolid serve examples/uno_r4_enclosure.py --port 8765 --watch --cache-dir .work/cache
+.venv/bin/typedsolid export examples/uno_r4_enclosure.py -o .work/uno-r4 --cache-dir .work/cache
+.venv/bin/typedsolid external .work/uno-r4/base.stl --json
+```
+
+すべてのサブコマンド (`serve` と `schema` を除く) は `--json` で機械可読なJSONを出力する。coding agentからの自動生成・修正ループと静的Linterの診断コード (`TS000`〜`TS013`) は [Agent生成フローと言語エコシステム](agent-workflow.md) を参照する。PythonパッケージにはPEP 561の `py.typed` と `_native.pyi` を同梱しており、静的型チェッカやLSPの補完がそのまま機能する。
 
 Rust unit testはcoreを対象とする。PyO3 bindingはPythonからnative moduleを読み込む統合testで検証し、libpythonをリンクするembedding用Rust testとは分離する。bindingもworkspace全体のclippy検査に含める。
 
@@ -111,9 +136,11 @@ print(model.preflight())
 export(model, ".work/plate")
 ```
 
-全座標はmm。`Feature(operation="cut")`は全Addを結合した後に差し引く。`hole`は`cut`のcylinder、`boss`は`add`のcylinderを作るhelperで、いずれも直径で指定する。`inner_fillet`は凹んだ内角を埋める`add`の`Fillet`、`round_edge`は凸の辺を丸める`cut`の`Fillet`を作る。`toward`は、内角では辺から空間へ、凸の辺では辺から材料の内側へ向かう2方向を、軸に垂直な2軸の順に与える。応力・熱は`Model.analyses`に解析ケースを宣言すると判定する。宣言しない種類は未評価で残り、`Policy.required`に加えるとexportが拒否される。
+全座標はmm。`Feature(operation="cut")`は全Addを結合した後に差し引く。`hole`は`cut`のcylinder、`boss`は`add`のcylinderを作るhelperで、いずれも直径で指定する。`inner_fillet`は凹んだ内角を埋める`add`の`Fillet`、`round_edge`は凸の辺を丸める`cut`の`Fillet`を作り、`inner_chamfer`は凹んだ内角を直線勾配で埋める`add`の`Chamfer` (45°支持面やリブ)、`bevel_edge`は凸の辺を直線で面取りする`cut`の`Chamfer`を作る。`toward`は、内角では辺から空間へ、凸の辺では辺から材料の内側へ向かう2方向を、軸に垂直な2軸の順に与える。`inner_chamfer`と`bevel_edge`の`distance`には単一値 (等脚45°) または2軸方向のタプル `(d0, d1)` を渡せる。応力・熱は`Model.analyses`に解析ケースを宣言すると判定する。宣言しない種類は未評価で残り、`Policy.required`に加えるとexportが拒否される。
 
-解析ケースは部品ごとに宣言し、材料に定数を与える。領域は`Box`、`Surface`、`AtFastener`、`AtKeepout`、`AtConnector`で指定する。格子間隔は`voxel_mm`で与え、省略すると`Policy.voxel_mm`を使う。2倍と4倍の格子でも解いて収束を確かめる。強度のケースでは、軸に平行な薄い壁を厚さ方向に1要素の板として表し、壁でない薄い部材と丸みの周りだけ格子を自動で細かくする (最大で格子間隔の1/8)。熱のケースは細かくしないため、4倍の格子で消える細い壁を含む部品は評価できない。端面を選ぶ`Box`は、細かくしたcellの側面を含まないよう薄くする。手法と制約は [設計](design.md#解析) を参照する。強度のケースの例は`examples/bracket_analysis.py` (腕の付け根を丸めたL字の金具。丸みの周りを0.5 mmに細かくする) にある。
+24通りの軸平行剛体変換 (`Placement`)・鏡映反転 (`mirror_features`)・等間隔配列 (`linear_pattern`)、高水準の筐体構築helper (`box_shell`、`mating_lip`、`vent_slits`、`standoff_gussets`)、および整理・収納モジュールhelper (`grid_bin`、`grid_baseplate`、`tool_slots`、`cable_comb`) により、実用的な電子機器筐体やモジュラ収納・工具スタンドを短い記述で組み立てられる。実例は `examples/uno_r4_enclosure.py` (90°回転したArduino UNO R4 WiFi、1.8 mm薄肉シェルの定常熱解析、M3インサート+座ぐり付き蓋ネジ、底面45°面取り) および `examples/desk_organizer.py` (42 mmピッチ2×1ベースプレート、仕切り・指すくいR・45°ラベル棚付き小物ビン、工具3種収納スタンド、収納時の転倒安定性・固有振動数・5G加速度荷重解析) に示す。
+
+解析ケースは部品ごとに宣言し、材料に定数を与える。領域は`Box`、`Surface`、`AtFastener`、`AtKeepout`、`AtConnector`で指定する。格子間隔は`voxel_mm`で与え、省略すると`Policy.voxel_mm`を使う。2倍と4倍の格子でも解いて収束を確かめる。強度と熱のいずれのケースでも、軸に平行な薄い壁を厚さ方向に1要素の板 (`BoxMesh`) として表して真の壁厚を保ち、壁でない薄い部材 (および強度の丸み・面取りの周り) は八分木で格子を自動で細かくする (最大で格子間隔の1/8)。端面を選ぶ`Box`は、細かくしたcellの側面を含まないよう薄くする。手法と制約は [設計](design.md#解析) を参照する。強度のケースの例は`examples/bracket_analysis.py` (腕の付け根を丸めたL字の金具。丸みの周りを0.5 mmに細かくする) にある。
 
 ```python
 from typedsolid import (
@@ -205,7 +232,7 @@ model = Model(parts=(tray, lid), sweeps=(corner.sweep,), fasteners=(corner.faste
 
 ネジを外す手順がある場合は`release=Release("open_lid")`のように外す状態を与える。蓋を外すstepより前に外すなら`Release()` (組立完了の状態) とする。省くとネジは外さないものとして扱い、ネジで留めた部品を引き離す分解stepがあると`fastener_release`が不合格となる。基板をネジで締める場合は`clamp_keepouts=("pcb",)`で基板のkeepoutを示す。
 
-熱圧入インサートを使う場合は`insert=InsertSpec(name, source, hole_mm, length_mm)`を与える。インサートは境目と面一に埋め、下穴はネジの先端と`tip_clearance_mm`の分まで延ばす。検査項目は [設計](design.md#ネジ固定の検査) を参照する。
+熱圧入インサートを使う場合は`insert=InsertSpec(name, source, hole_mm, length_mm)`を与える。インサートは境目と面一に埋め、下穴はネジの先端と`tip_clearance_mm`の分まで延ばす。ネジの頭をclamp部品の内部へ沈める座ぐり穴を設ける場合は、`seat_mm`を座ぐり底面の座標とし、`counterbore_mm` (`>= screw.head_mm`) と`counterbore_from_mm` (clampの外表面座標) をあわせて指定する。`fastener_fit`は貫通穴だけでなく外表面から座面までの頭径ポケットにclampの材料がないことも検査する。検査項目は [設計](design.md#ネジ固定の検査) を参照する。
 
 材料と印刷機の値は`Profile`にまとめ、`Policy`、FDMの製造案、`Assembly`を作る。材料はIRの`Material`として`Model.materials`に渡し、部品の`material`で参照する。印刷機と設計値はIRに現れない。値はすべて必須で、既定値はない。
 
@@ -371,9 +398,9 @@ except ValueError as error:
 
 図の読み方と各ruleの検出箇所の定義は [設計](design.md#検出箇所と図) を参照する。
 
-## 3D viewer
+## 3D viewer とローカル Live-Watch GUI
 
-`export`は`figures/viewer.html`に、部品のmesh、keepout、全checkと検出箇所、解析ケースの表面分布を埋め込んだ1つのHTMLを書く。外部の資源を読まないため、browserで`file://`のまま開ける。`build`の結果からは`typedsolid.cadquery.write_viewer_figure(result, path)`で書ける。操作と表示状態のURLは [設計](design.md#3d-viewer) を参照する。
+`export`は`figures/viewer.html`に、部品のmeshと外形寸法、keepout、検査サマリと全check・検出箇所、解析ケースの表面分布を埋め込んだ1つのHTMLを書く。外部の資源を読まないため、browserで`file://`のまま開ける。検査落ちした途中モデルや外部STL/STEPでも、`typedsolid view <target> -o .work/viewer.html` で単体HTMLを直接書き出せる。さらに `typedsolid serve <target> --watch` を起動すると、ローカルループバック (`http://127.0.0.1:8765/`) で3D Web Viewerと静的Lint診断を配信し、ファイル保存のたびに自動再build・カメラ姿勢や断面位置を保った自動リロードを行う。キーボードの `1`〜`4` で視点プリセット、`x`/`y`/`z` で断面切り替え、`r` で視点リセット、`/` でcheck検索にフォーカスできる。操作と表示状態のURLは [設計](design.md#3d-viewer) を参照する。
 
 viewerの描画は、`docker/viewer/Dockerfile`のimageの中のChromiumで撮影して確かめる。
 

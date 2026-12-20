@@ -65,7 +65,10 @@ class EnclosureFixtureTests(unittest.TestCase):
         """meshはexport後にしか判定できず、strength/thermalは未実装である。"""
         result = self.results["baseline"]
         unevaluated = {c["rule"] for c in result.report["checks"] if c["status"] == "not_evaluated"}
-        self.assertEqual(unevaluated, {"mesh_manifold", "mesh_volume", "strength", "thermal"})
+        self.assertEqual(
+            unevaluated,
+            {"mesh_manifold", "mesh_volume", "strength", "thermal", "modal", "stability"},
+        )
 
     def test_baseline_is_a_single_solid_with_an_open_top(self):
         result = self.results["baseline"]

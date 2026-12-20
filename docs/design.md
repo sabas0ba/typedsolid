@@ -28,26 +28,27 @@
 
 | 層 | 責務 | 持たない責務 |
 |---|---|---|
-| Python API | typed dataclassによるモデル組立、serialization、部品catalog | 検証の独自再実装 |
-| Rust core | schema、単位、ID、role、入力検証、preflight、出力判定 | OCCTオブジェクト保持 |
+| Python API / CLI | typed dataclassによるモデル組立、軸平行座標変換、筐体構築helper、JSON入出力、部品catalog、統合CLI (`typedsolid`) | 検証の独自再実装 |
+| Rust core | schema、単位、ID、role、入力検証、preflight、voxel DFM、FEM解析、出力判定 | OCCTオブジェクト保持 |
 | PyO3 binding | JSON境界でcoreを呼ぶ | CAD処理 |
-| CadQuery backend | IR→形状、最終solid・干渉検査、STL/STEP出力 | 未対応ルールの合格判定 |
+| CadQuery backend | IR→形状、最終solid・干渉・締結検査、STL/STEP・投影図・viewer出力 | 未対応ルールの合格判定 |
 
-JSONは初期のFFI・保存境界であり、Python scriptの文字列を評価しない。今後の性能測定で問題になるまで、独自の複雑なFFIオブジェクト共有を導入しない。
+JSONは初期のFFI・保存境界であり、Python scriptの文字列を評価しない。今後の性能測定で問題になるまで、独自の複雑なFFIオブジェクト共有を導入しない。統合CLIの`preflight`、`catalog`、`cache`サブコマンドおよびSTLに対する`external`はCadQueryを読み込まずに動作し、`check`と`export`のみがbackendを遅延読み込みする。
 
 部品catalogはIRを組み立てるための寸法データであり、検証には関与しない。catalogが返す`Keepout`と`Feature`は手で書いたものと区別されず、同じRust coreで検証される。値はすべて公式資料が寸法線として与える数値に限り、記載のない項目は`None`として利用側に指定を求める。詳細は [部品catalog](catalog.md) を参照する。
 
-## IR v14
+## IR v15
 
-- 長さはmm。座標は右手系で全Part共通、+Zを上方とする。回転・配置変換はまだ扱わない。
-- `Model`は`schema_version=14`、`parts`、`keepouts`、`sweeps`、`assembly`、`fasteners`、`materials`、`snap_fits`、`connectors`、`analyses`、`policy`を持つ。`analyses`は解析ケースを持たなければ出力を省く。
+- 長さはmm。座標は右手系で全Part共通、+Zを上方とする。IR自体は単一の組立座標系で表し、Python APIの`Placement` (立方体の回転群 $SO(3, \mathbb{Z})$ の24姿勢 + 並進)、鏡映反転、配列複製が整数行列演算により丸め誤差なくIR座標へ展開する。任意角の非軸平行primitiveは扱わない。
+- `Model`は`schema_version=15`、`parts`、`keepouts`、`sweeps`、`assembly`、`fasteners`、`materials`、`snap_fits`、`connectors`、`analyses`、`policy`を持つ。`analyses`は解析ケースを持たなければ出力を省く。Python側では`Model.from_json`により旧版を含む任意のJSONから正規化済みの`Model`を復元できる。
 - `Part`は単独の製造部品。`Feature`のIDはPart内で一意、Part IDとKeepout IDは各名前空間内で一意とする。
 - `Part`は製造案`manufacturing` (1〜16件) と、そのうち採用する案のid`adopted`を持つ。IRに記述した座標は組立状態の姿勢であり、製造時の姿勢は製造案が持つ。詳細は [製造案](#製造案) を参照する。
 - `Feature`は`shape`、`role`、`operation`を持つ。roleは`base/wall/mount/rib/generic`。roleだけで強度を保証しない。
-- `shape`は`kind`で分岐する。`box`は`min`/`max`、`cylinder`は`axis`、軸に垂直な平面上の`center`、`radius`、軸方向の`span`を持つ。cylinderは軸平行に限る。任意軸は配置変換とあわせて後続項目とする。
-- `fillet`は軸平行の辺に沿う丸みで、`axis`、軸に垂直な平面上の辺の位置`edge` (並びは`center`と同じ)、`radius`、`span`、辺から正方形を取る2方向`toward` (軸に垂直な2軸を`edge`と同じ順に並べる) を持つ。形は一辺`radius`の正方形の柱から、奥の角を軸とする半径`radius`の円柱を引いたものである。`add`では凹んだ内角を埋め、`cut`では凸の辺を丸める。OCCTのedge選択は使わず、boxとcylinderのBooleanで作る。掃引の形状には使えない。
-- 穴は`operation=cut`のcylinder、bossは`add`のcylinderで表す。面取りと、辺を選んで丸めるOCCTのfilletは、edge選択に依存するため導入しない。
-- filletの最小feature寸法は半径と長さの小さい方とする。先端は厚さが0に近づくが、他のfeatureと一体になる部分であり、その薄さは最終形状の肉厚の検査が見る。
+- `shape`は`kind`で分岐する。`box`は`min`/`max`、`cylinder`は`axis`、軸に垂直な平面上の`center`、`radius`、軸方向の`span`を持つ。cylinderは軸平行に限る。
+- `fillet`は軸平行の辺に沿う丸みで、`axis`、軸に垂直な平面上の辺の位置`edge` (並びは`center`と同じ)、`radius`、`span`、辺から正方形を取る2方向`toward` (軸に垂直な2軸を`edge`と同じ順に並べる) を持つ。形は一辺`radius`の正方形の柱から、奥の角を軸とする半径`radius`の円柱を引いたものである。`add`では凹んだ内角を埋め、`cut`では凸の辺を丸める。OCCTのedge選択は使わず、boxとcylinderのBooleanで作る。掃引やkeepoutの形状には使えない。
+- `chamfer`は軸平行の辺に沿う面取り (直角三角柱) で、`axis`、`edge`、2方向の面取り幅`distances` (`[d0, d1]`)、`span`、`toward` (軸に垂直な2軸を`edge`と同じ順に並べる) を持つ。形は`edge`から`toward`の2方向へそれぞれ`distances[0]`、`distances[1]`離れた2点を結ぶ直角三角形を`span`の範囲に押し出した柱である。`add` (`inner_chamfer`) では凹んだ内角を直線勾配で埋めて45°支持面やリブ (gusset) を作り、`cut` (`bevel_edge`) では凸の辺を面取りする。FDMで造形板に接する底面の外辺は、`fillet`で丸めると接線が水平に近づいて`support_free`で不合格となるが、45°の`chamfer`なら支持材なしで造形できる。OCCTのedge選択は一切使わず、明示座標の三角形断面を直接押し出して生成する。掃引やkeepoutの形状には使えない。
+- 穴は`operation=cut`のcylinder、bossは`add`のcylinderで表す。辺番号やトポロジ探索で対象を選ぶOCCTのfillet/chamfer演算は使わない。
+- filletの最小feature寸法は半径と長さの小さい方、chamferの最小feature寸法は`distances[0]`、`distances[1]`、長さの3つの最小値とする。先端は厚さが0に近づくが、他のfeatureと一体になる部分であり、その薄さは最終形状の肉厚の検査が見る。
 - Booleanの意味は「すべてのAddの和から、すべてのCutを引く」。記述順依存の逐次CSGではない。Cutは生成用であり、最小feature寸法ルールの対象外。
 - 最小feature寸法はprimitiveの寸法を測る。cylinderは直径と高さの小さい方とする。
 - `Keepout`は確保領域と面ごとのclearanceを持つ。`clearance_mm`は`default`と面名 (`minus_x`等) の上書きからなる。支持面へ接触させる面だけを0にでき、他の面の要求は残る。
@@ -70,7 +71,7 @@ JSONは初期のFFI・保存境界であり、Python scriptの文字列を評価
 
 ### 旧版からの昇格
 
-`schema_version`が1〜13のJSONは、読み込み時に順に昇格してv14へ変換する。いずれも対応は一意に定まる。
+`schema_version`が1〜14のJSONは、読み込み時に順に昇格してv15へ変換する。いずれも対応は一意に定まる。
 
 - v1→v2: v1は軸平行box、一様clearance、単一accessだけを表現できる。`bounds`は`shape`の`kind=box`へ、数値の`clearance_mm`は`{"default": n}`へ、`access`の文字列は1要素の配列へ、`null`は空配列へ移す。
 - v2→v3: v2は分解手順を持たないため、空の`assembly`を補う。v2の入力に`assembly`が現れた場合は拒否する。
@@ -85,8 +86,9 @@ JSONは初期のFFI・保存境界であり、Python scriptの文字列を評価
 - v11→v12: v11の姿勢は傾きを持たず、`turn_deg`は直角に限られたため、そのまま受理する。v11の入力に`tilt_deg`が現れた場合は拒否する。
 - v12→v13: v12は解析ケースと解析の材料定数を持たないため、そのまま受理する。v12の入力に`analyses`か、材料の`elastic`、`allowable_stress_mpa`、`interlayer_allowable_stress_mpa`、`thermal_conductivity_w_per_mk`が現れた場合は拒否する。
 - v13→v14: v13はfilletの形状を持たないため、そのまま受理する。v13の入力に`kind`が`fillet`の形状が現れた場合は拒否する。
+- v14→v15: v14はchamferの形状を持たないため、そのまま受理する。v14の入力に`kind`が`chamfer`の形状が現れた場合は拒否する。
 
-出力は常にv14で、旧版では書き出さない。Python APIの`Keepout(access=...)`は、`to_json`が同じ規則で`Sweep`へ展開する省略形として残す。
+出力は常にv15で、旧版では書き出さない。Python APIの`Keepout(access=...)`は、`to_json`が同じ規則で`Sweep`へ展開する省略形として残す。
 
 ## 検査と出力
 
@@ -191,7 +193,7 @@ fixtureは`examples/assembly_defects.py`が持ち、`tests/test_projection.py`�
 - **部品**: 部品ごとに表示と半透明を切り替える。検出箇所は部品の内部にあることが多いため、深度によらず手前に描く。keepoutは緑の線 (clearanceを含まない) で描く。
 - **断面**: x、y、zのいずれかの平面より正の側 (反転で負の側) を描かない。切り口は部品色を暗くした地に45°の斜線を入れて塗り、半透明の部品では切り口も同じ透明度で描く。切り口は、部品ごとに断面より残す側の面を深度によらず数えてstencilの偶奇を反転し、奇数の画素 (断面の平面が部品の内部にある画素) だけに平面を塗って求める。meshが閉じていることを前提とし、閉じていない部分では切り口が欠けるか余分に塗られる。stencilを得られない環境では切り口を描かず、切り口から見える部品の内面を灰色で描く。
 - **操作**: dragで回転、右dragまたはshift+dragで平行移動、wheelまたはpinchで拡大する。
-- **解析の分布**: 解析ケースを解いたモデルでは、応力、層間の引張、変位、温度の表面分布を選んで部品を色分けする。値は格子間隔hの解の値 (外挿前) で、判定には使わない。色の範囲は、基準値 (温度は周囲温度、他は0) から上限まで (上限を超えた値は赤)、値の最小から最大まで、上限を中点とする発散、数値で与える範囲から選び、カラーマップは連続 (青) と発散 (青、灰、赤) から選ぶ。応力を判定しない拘束と荷重の近傍は、値の色に45°の斜線を重ねる。凡例に範囲、単位、格子間隔、上限を示す。
+- **解析の分布**: 解析ケースを解いたモデルでは、応力、層間の引張、変位、温度、および第1次固有振動モード振幅 (`mode_shape`) の表面分布を選んで部品を色分けする。値は格子間隔hの解の値 (外挿前) で、判定には使わない。色の範囲は、基準値 (温度は周囲温度、他は0) から上限まで (上限を超えた値は赤)、値の最小から最大まで、上限を中点とする発散、数値で与える範囲から選び、カラーマップは連続 (青) と発散 (青、灰、赤) から選ぶ。応力を判定しない拘束と荷重の近傍は、値の色に45°の斜線を重ねる。凡例に範囲、単位、格子間隔、上限を示す。
 
 表示状態はURL fragmentに書く。例えば`viewer.html#check=12&loc=0&clip=z:8&ghost=tray`は、12番目 (0始まり、reportの順) のcheckを選び、その最初の検出箇所を注視し、z=8 mmで切り、`tray`を半透明にした表示である。製造案の選択は`plan=*` (すべて) か`plan=<id>`で書く。分布は`field=<番号>`、`map=diverging`、`scale=data|diverging|custom`、`range=<下端>,<上端>`で書く。同じURLを開くと同じ表示になり、利用者間で表示を共有できる。平行移動は記録しない。
 
@@ -246,7 +248,7 @@ DOMとWebGLに依存しない処理 (行列、データの復号、fragmentの�
 
 | 項目 | 内容 |
 | --- | --- |
-| `through` | 座面から境目まで、貫通穴径の円柱にclampの材料がない。ネジがclampに噛むと締め付けにならないため、外径でなく貫通穴径で見る |
+| `through` | 座面から境目まで、貫通穴径の円柱にclampの材料がない。さらに座面がclampの外表面より奥へ沈む場合 (座ぐり) は、外表面から座面までの頭径 (`screw.head_mm`) の円柱ポケットにもclampの材料がないことを検査する。ネジがclampに噛むか頭が座面に届かないと締め付けにならないためである |
 | `bearing` | 貫通穴径から頭径までの輪帯が、座面から0.5 mm (clampがそれより薄ければその厚み) clampの材料で埋まっている |
 | `engagement` | セルフタップは、境目から先端までの下穴径〜外径の輪帯とbaseの共通体積を輪帯の断面積で割った長さ。インサートは、境目を越えたネジの長さとインサート長の小さい方。いずれも`min_engagement_mm`以上 |
 | `clear_tip` | 下穴 (インサートの場合はインサート穴と、その先のネジ外径の経路) にbaseの材料がない。先端が底に当たると締め付けにならない |
@@ -287,6 +289,7 @@ DOMとWebGLに依存しない処理 (行列、データの復号、fragmentの�
 - `mold_undercut` (射出成形の案に限る): `up`の軸の各列で、最初と最後の材料の間にある空cellを、型を開く軸のどちら側へも抜けない空間とする。2枚型をまっすぐ開くことだけを考え、スライドなどの側方の型は扱わない。
 - `mold_thick_wall` (射出成形の案に限る): 材料cellから空cellの中心までの距離をdとし、内接球の直径を表面までの半cellを除いた(2d - 1) cellと見積もる。これに格子1つ分を加えた2d cellが`max_wall_mm`を超える材料を厚肉の芯とする。内接球で測るため、壁の角を厚肉と誤らない。格子化で壁は最大1 cell厚くなるため、厚さ2 mmの壁の交差部は`voxel_mm` 0.5で3 mmを超えうる。
 - `mold_draft` (射出成形の案に限る): 抜き勾配。軸平行のboxとcylinderは型の開く向きに平行な面に勾配を持たないため評価せず、not_evaluatedとする。
+- `print_feasibility` (FDMまたはUV樹脂の案で `max_support_ratio`、`min_support_access_mm`、`min_bed_area_mm2` のいずれかを指定した場合、または `policy.required` に含めた場合): `support_free` で未支持となったoverhang cellから直下の部品表面または最下層まで垂らしたサポート柱の体積 `support_vol`、外部境界から幅 `min_support_access_mm` の通路を通って空空間内で到達できない閉塞サポート体積 `trapped_vol` (Euclidean距離場による工具中心到達域からの空cell制約付きChebyshev膨張で判定)、および最下層 (造形板接触層) の材料面積 `bed_area` を求め、サポート体積比の上限超過・除去不能な内部閉塞サポート・密着面積不足を検出箇所付きでfailとする。あわせて `voxel::recommend_orientations` (`typedsolid orient` / `typedsolid.orient`) は6軸および45°傾斜候補姿勢を一括シミュレーションし、オーバーハング・サポート体積比・閉塞サポート・密着面積・光造形吸盤・snap fitおよびストラップ穴の層間剥離リスクの複合スコアで最良姿勢と形状修正指針を導出する。
 
 `support_free`はノズル径、層厚、冷却、材料といったslicerとプリンタの条件を含まない。UV樹脂の案でも同じ層の判定を用い、樹脂のsupportの配置や剥離力は扱わない。判定は幾何のみに基づく保守的な近似であり、実際に支持なしで印刷できることを保証しない。slicerでの評価との突合は`docs/development.md`の手順による。
 
@@ -362,14 +365,24 @@ Python APIの`snap_fit`は、根元の面の中心、寸法、向きから梁と
 
 Python APIの`connector_opening`は、抜く向き、プラグ断面の中心と寸法、嵌合状態のプラグの範囲、切り欠く壁の範囲、clearance、出典から、cut feature、`Sweep`、`Connector`を作る。catalogの`Board.connector_center`は、資料が寸法化したコネクタの辺上の位置から`center`を求める。高さ方向の中心は資料が与えないため、呼び出し側が指定する。
 
+## 可動機構・ストラップ穴・寸法公差の検査
+
+- `mechanism_motion` (`Model.joints`): 組立姿勢 (0° / 0 mm) では干渉しなくても動作途中で噛み込む設計ミスを防ぐため、物理関節の全可動域をbackendのOCCT形状上で検査する。`Revolute` (軸平行回転ヒンジ: `axis`、`pivot`、`range_deg`、任意の軸受接触半径`contact_radius_mm`) は可動域を最大5°刻みで標本化してB-Repを剛体回転 (`gp_Trsf`) させ、固定部品および外部keepoutとの共通体積が0であること (`<id>/motion`)、両部品がヒンジ軸受領域に係合していること (`<id>/bearing`)、および軸受接触域を除いた最短距離 (`BRepExtrema_DistShapeShape`) が `clearance_mm` 以上であること (`<id>/clearance`) を判定する。`Prismatic` (並進スライダ: `direction`、`range_mm`) は横方向に `clearance_mm` だけ膨張させた掃引包絡で全ストロークの干渉と隙間不足 (`<id>/motion`) を判定する。
+- `strap_strength` (`Model.strap_holes`): ストラップ穴・ランヤードラグについて、Rust coreが穴近傍を細格子サンプリングし、所要内径 `bore_mm` の円柱内に障害物がないこと (`<id>/passage`) と、引張方向 `pull_direction` の荷重 `pull_newtons` に対する二面せん断引き抜き応力 $\frac{\sqrt{3} F}{2 A_{\text{ahead}}}$、ブリッジ中央曲げ応力 $\frac{3 F d}{4 B e^2}$、および両脇耳の純引張応力 $\frac{F}{A_{\text{net}}}$ の最大値が安全率 `safety_factor` 込みの許容応力以下であること (`<id>/ligament`) を製造案ごとに判定する。積層造形案では積層方向ベクトルと引張方向のなす角から層内許容応力と層間許容応力を二次相互作用式で補間し、積層方向に引張が掛かる姿勢での層間剥離を検出する。
+- `dimensional_tolerance` (`Model.tolerances` / `ToleranceFit`): 公称嵌合寸法 `nominal_dimension_mm` と基準温度での公称隙間 `nominal_gap_mm` に対し、部品と相手側の製造公差 (`±part_tolerance_mm`、`±mate_tolerance_mm`) および温度変化による熱膨張差 $\Delta g_{\text{th}} = L (\alpha_{\text{outer}} - \alpha_{\text{inner}})(T_{\text{op}} - T_{\text{ref}})$ を重ね合わせる。運転温度 $T_{\text{op}}$ は直接指定のほか `analyses.thermal` の定常熱伝導FEMケース (`thermal_case`) の3格子収束最高温度から自動連成でき、熱ケースが未収束の場合は合格に変えず `not_evaluated` とする。常温・高温の両端で最悪条件 (Worst-Case) と二乗和平方根 (RSS) の隙間範囲を算出し、最小隙間 `min_gap_mm` (焼き付き・干渉防止) および任意の最大隙間 `max_gap_mm` (高温時のガタ・芯ずれ防止) を判定する。
+
+Python APIの `typedsolid.mechanism` は、これらを一括構築する高水準ビルダ `hinge_joint`、`slider_joint`、`strap_hole`、`motor_mount` を提供する。
+
 ## 解析
 
 部品1つの線形弾性 (`StructuralCase`) と定常熱伝導 (`ThermalCase`) を、最終形状の検査と同じvoxel格子の上で解く。外部solverとmesherは使わず、Rust coreに実装した。候補としたscikit-femとMFEMはBSD-3であるが、四面体のmesherはいずれもcopyleft (GmshはGPL、fTetWildはMPL-2.0) であり、voxelの格子をそのまま要素とする方式を選んだ。
 
 ### 解析ケース
 
-- `StructuralCase`は`id`、`part`、変位を0に拘束する`supports` (領域の列)、`forces` (領域と合計の力`newtons` [N])、許容応力を割る`safety_factor` (1〜100)、任意の`max_deflection_mm`、任意の`voxel_mm`を持つ。材料に`elastic`と`allowable_stress_mpa`が必要で、採用した製造案が積層する製造法 (FDM、光造形) なら`interlayer_allowable_stress_mpa`も必要である。
+- `StructuralCase`は`id`、`part`、変位を0に拘束する`supports` (領域の列)、`forces` (領域と合計の力`newtons` [N]、省略可)、任意の体積力加速度`acceleration_m_per_s2` ([m/s²]、自重や輸送・衝撃のG荷重)、任意の熱弾性連成`thermal_case`と基準温度`reference_temperature_c` ([°C]、組で指定)、許容応力を割る`safety_factor` (1〜100)、任意の`max_deflection_mm`、任意の`voxel_mm`を持つ。`forces`・`acceleration_m_per_s2`・`thermal_case`のうち少なくとも1つの荷重源が必要である。材料に`elastic`と`allowable_stress_mpa`が必要で、積層する製造法なら`interlayer_allowable_stress_mpa`、`acceleration_m_per_s2`を使うなら密度`density_kg_per_m3` ([kg/m³])、`thermal_case`を使うなら線膨張係数`thermal_expansion_per_k` ([1/K]) と熱伝導率`thermal_conductivity_w_per_mk`も必要である。体積力は要素体積と密度から各節点へ配分し、熱連成は同じ格子間隔・細分で解いた定常温度場を構造節点で三線形補間し、Wilson非適合モードの静的縮約を含めて等価節点熱膨張荷重と熱応力控除を計算する。
 - `ThermalCase`は`id`、`part`、`heat_inputs` (領域と`watts`)、`fixed_temperatures` (領域と`celsius`)、`convection` (領域、熱伝達係数`h_w_per_m2k`、周囲温度`ambient_c`)、上限`max_temperature_c`、任意の`voxel_mm`を持つ。熱の出口として対流か固定温度が1つ以上必要である。異なる温度の固定温度の領域が節点を共有する場合は、記述順で解が変わるためnot_evaluatedとする。筐体内の空気は利用者が与える周囲温度として扱い、空気の流れは解かない。接触熱抵抗と放射は扱わない。
+- `ModalCase` (`Rule::Modal`) は`id`、`part`、拘束`supports`、第1次固有振動数の下限`min_frequency_hz` ([Hz])、任意の加振周波数配列`excitation_hz` ([Hz]、モータ回転数や高調波など) と相対離調余裕`min_resonance_margin` (`(0, 0.95]`)、任意の`voxel_mm`を持つ。材料に`elastic`と`density_kg_per_m3`が必要である。三線形整合質量行列とAMG前処理CGを用いた2次元部分空間逆反復法 (Rayleigh-Ritz射影) により最低次の固有振動数を求め、3段の格子収束と安全側への外挿を経て`min_frequency_hz`以上であること、および各加振周波数`f_exc`の禁止帯域`[f_exc·(1 - margin), f_exc·(1 + margin)]`と重ならないことを判定する。表面分布として正規化モード振幅 (`mode_shape`、単位`rel`、0〜1) をviewerへ出力し、不合格時は振幅0.5以上の腹の要素群を`locations`として返す。
+- `StabilityCase` (`Rule::Stability`) は`id`、一体で静止する部品群`parts`、重力方向`down` (既定`minus_z`)、最小静的転倒角の下限`min_tip_angle_deg` ([deg])、収納物・搭載物の配列`payloads` (`id`、`mass_g` [g]、重心`center` [mm])、任意の`voxel_mm`を持つ。各部品の材料に`density_kg_per_m3`が必要である。部品群の質量・重心と`payloads`を合成した全重心、および最下層接地要素群の水平面2次元凸包 (Andrew's monotone chain) の全辺に対する符号付き内側余裕距離`d_min`と接地面からの重心高さ`h_cm`から静的転倒角`atan2(d_min, h_cm)`を求め、3段の格子収束を経て判定する。不合格時は全重心と臨界転倒稜線の2箇所を`locations`として返す。
 - 領域は`surface` (表面すべて)、`box` (軸平行のbox内の表面)、`fastener` (baseの部品では下穴の壁、clampの部品では頭の座面)、`keepout` (keepoutの箱に接する表面)、`connector` (コネクタ開口の縁) である。Boolean後の面番号は使わない。格子の露出した面のうち、面の中心が領域に入るものを選ぶ。端面を選ぶboxの厚さが端のcellの一辺の半分を超えると、そのcellの側面も選ばれる。局所的に細かくした所ではcellが小さいため、端面だけを選ぶboxは薄くする。参照による領域は、最も粗い格子の段を含めるため`2·voxel_mm`だけ広げる。1つの面は、先に書いた対流の領域にだけ属する。
 - 力と熱量は、領域の表面へ面積に比例して一様に分布させる。
 
@@ -391,7 +404,7 @@ Python APIの`connector_opening`は、抜く向き、プラグ断面の中心と
 - 3つの格子は、面内の一辺s、2s、4sの格子で、厚さはいずれも形状どおりである。
 - 接合: 壁の要素と八分木のcellの面は揃わない。ある要素の隅が別の要素の面や辺の内側に乗る節点は、乗る先の要素の8隅の三重線形補間で決まるものとし、未知数から除く。壁の隅は八分木のcellの面に、cellの節点は壁の側面に乗り、従属は循環し得るため、従属の関係の強連結成分ごとに小さな連立方程式を解き、従属しない節点の線形結合として表す。
 - 壁の側面に接する八分木のcellは、壁の面 (厚さの軸の両端) の平面で直方体に分け、壁の隅をcellの隅とする。分けないと、拘束がcellの面を壁の厚さの範囲で1次式に縛り、壁の厚さが格子の線に揃わない粗い格子ほど硬くなった。厚さ1.5 mmの板を6 mm角の塊から伸ばした片持ち梁は、分ける前は0.0581、0.0560、0.0557 mm (h、2h、4h) と差が縮まず未評価、分けた後は0.0581、0.0578、0.0571 mmと収束した。cellの一辺の5%に満たない端は分けない。
-- 熱のケースは壁の要素を使わない。
+- 熱のケース、固有振動数のケース、転倒安定性のケースでも、`4·voxel_mm`未満の薄い板に壁の要素を使い、真の厚さと曲げ・熱伝導特性を保つ。
 - 制約: 軸に平行な壁に限る。面内の2軸の長さが厚さの2倍に満たない部材 (細い帯、棒) は壁とせず、八分木で細かくする。
 
 ### 局所的な細分
@@ -404,7 +417,7 @@ Python APIの`connector_opening`は、抜く向き、プラグ断面の中心と
 - 大きいcellの面や辺の内側に乗る隣の小さいcellの節点 (hanging node) は、壁の要素と同じく、乗る先の要素の隅の値の三重線形補間で決まるものとし、未知数から除く。変位と温度は節点で連続である。従属する節点に掛かる荷重は主節点へ配る。露出した面は、要素の面から同じ平面で接する他の要素の面を矩形として引いた残りとする。
 - 拘束の面に従属する節点が乗り、その主節点に拘束しないものがある場合は、面の拘束が辺や点の拘束になるため、八分木の節点なら隣の大きいcellを分割して格子を作り直す。分割しても従属が残る節点 (壁の要素の側面に乗る八分木の節点など) と八分木の節点でない節点は、主節点の補間で動くままとする。主節点を拘束すると、拘束が面の外の節点へ広がるためである。
 - 1つの格子の要素は150万までとし、超える場合は解かずにnot_evaluatedとして、必要な要素数をmessageに書く。全体が薄い壁の部品は壁の要素で表すため、細分の対象とならない。
-- 熱のケースは細分しない。温度は薄い壁でも一様な格子で収束している。
+- 熱のケースではまず壁の要素のみで解き、`4·voxel_mm`未満の壁でない細い部材があり粗い格子で断面が歪むか未収束となる場合に八分木細分へ切り替える。固有振動数のケースでは壁の要素と部材厚の細分を行い、局所応力集中のための角細分は省く。
 - 厚さを測る格子を作れない場合 (格子の上限を超える場合) は、細分せずに一様な格子で解き、その旨をmessageに書く。収束の判定は変わらない。
 - 判定値と分布のmessageの格子間隔は、細かくした格子では一辺の最小から最大までを`0.5–1 mm`のように書く。
 
@@ -413,8 +426,8 @@ Python APIの`connector_opening`は、抜く向き、プラグ断面の中心と
 - 格子間隔h、2h、4hで解き (局所的に細かくした格子では各所の一辺s、2s、4s)、判定する量 (応力、層間の引張、変位、温度の上昇) について、hと2hの相対差が20%以下であり、かつhと2hの差が2hと4hの差の0.7倍以下である (収束の次数0.5以上) ことを求める。相対差が1%以下なら差の縮みは問わない。満たさなければnot_evaluatedとする。鋭い内角の応力は特異点であり、細分するほど値が増える。2段の比較だけでは、粗い格子で特異性の増え方が小さく、見逃した。
 - 上限と比べる値は、hの値に、差が等比で縮むとみなした残りの和を加えたものとし、1次の収束に当たるhと2hの差を下限とする。細分で値が減る場合は外挿しない。
 - 拘束と荷重の面を持つcellから、各軸に中心の距離が8s (その場所の最も粗い格子の2 cell分。一様な格子では`8·voxel_mm`) 以内のcellは、応力と層間の引張の判定から除く。拘束域の縁は理想化した境界条件による特異点であり、細分するほど応力が増える。除いた範囲は`<case>/boundary_stress`として常にnot_evaluatedで残し、その範囲の最大値をmessageに書く。
-- 最も粗い格子でも部品と領域を表せる必要がある。熱のケースは細分しないため、`voxel_mm`の4倍より細い壁は最も粗い格子で消え、連結が切れるか領域が面を持たなくなり、not_evaluatedとなる。
-- checkのtargetは`<case>/stress`、`<case>/interlayer` (積層する製造法のみ)、`<case>/deflection` (`max_deflection_mm`を与えた場合)、`<case>/boundary_stress`、`<case>/temperature`である。failでは、判定値と同じ比で外挿したcellの値が上限を超えたcellを検出箇所とする。
+- 最も粗い格子でも部品と領域を表せる必要がある。熱のケースでも、`4·voxel_mm`未満の薄い壁は厚さ方向に1要素の壁の要素 (`BoxMesh`) で表して真の壁厚を保ち、壁でない細い部材が`4·voxel_mm`の格子で消えるか断面を維持できない場合は自動で八分木の局所細分へ切り替える。固定温度の領域に八分木の従属節点が乗る場合は、強度の拘束と同様に隣接cellを分割して面全体の温度を保持する。
+- checkのtargetは`<case>/stress`、`<case>/interlayer` (積層する製造法のみ)、`<case>/deflection` (`max_deflection_mm`を与えた場合)、`<case>/boundary_stress`、`<case>/temperature`、`<case>/frequency` (`ModalCase`)、`<case>/tipping` (`StabilityCase`) である。failでは、上限・下限に違反した要素群 (転倒安定性では全重心と臨界転倒稜線) を検出箇所とする。
 
 ### 検証
 
@@ -423,8 +436,12 @@ Python APIの`connector_opening`は、抜く向き、プラグ断面の中心と
 | 引張棒 (20×6×6 mm、360 N) | σ = 10 MPa、δ = FL/(EA) = 0.2 mm | 一致 (表示桁の範囲) |
 | 片持ち梁 (30×6×6 mm、先端1 N、ν = 0) | たわみ FL³/(3EI) + FL/(κGA) = 0.0853 mm | 0.0863 mm (+1.2%) |
 | 同、拘束から4.5 mmの断面の曲げ応力 | F(L − x)c/I = 0.708 MPa | 0.701 MPa、判定値0.722 MPa |
-| 一端加熱・他端固定温度の棒 | T = T₀ + QL/(kA) | 一致 |
+| 自重・加速度を受ける片持ち梁 (30×6×6 mm、ρ = 2000 kg/m³、a = −1000 m/s²) | 等分布荷重たわみ wL⁴/(8EI) + wL²/(2κGA) | 3%以内で一致 |
+| 一端加熱・他端固定温度の棒 (含・薄肉1.2 mm板、1.5 mm角細棒) | T = T₀ + QL/(kA) | 一致 (壁要素および八分木細分) |
 | 同、他端を対流 | 膜の抵抗Q/(hA)を加えた値 | 一致 |
+| 熱弾性連成 (20×6×6 mm、α = 10⁻⁴ /K、ΔT = 50 K、ν = 0) | 自由膨張角変位 0.1086 mm、両端拘束応力 EαΔT = 5.0 MPa、上下温度差の熱反り αΔT·L²/(2h) | 3つの格子で収束し解析解と整合 |
+| 片持ち梁の第1次固有振動数 (48×12×12 mm、E = 1 GPa、ρ = 1250 kg/m³) | Euler-Bernoulli 752.5 Hz (Timoshenko回転慣性・せん断補正で約725 Hz) | 3つの格子で収束し補正理論値と一致 |
+| 直方体スタンドの質量・重心と偏心工具荷重による転倒角 (20×20×40 mm、ρ = 1250 kg/m³) | 質量 20.0 g、空荷転倒角 atan2(10, 20) = 26.57°、偏心過荷重で転倒 | 0.2°以内で一致、過荷重でfail・2箇所検出 |
 | 片持ちの板 (15×3×1.5 mm、先端0.01 N、ν = 0、格子0.5 mm) | たわみ 0.0134 mm | 厚さ方向に1要素の壁の要素 (面内0.25 mm) で、3つの格子とも0.0134 mm |
 | 同、拘束から2.25 mmの断面の曲げ応力 | F(L − x)c/I = 0.1133 MPa | 0.1123 MPa、判定値0.1156 MPa |
 | 4辺を固定した正方形の板 (20×20×1 mm、合計1 Nの一様な圧力、ν = 0、格子0.5 mm) | 中央のたわみ0.00126·q·a⁴/D = 0.00605 mm (Timoshenko) | 壁の要素で0.0062、0.0062、0.0061 mm (+2.5%、せん断変形を含む) |
@@ -443,7 +460,7 @@ Raspberry Pi 4の筐体の底は、基板を締めるbossから0.05 Wを受け�
 
 ### 分布の表示
 
-解析は、3つの格子で解けたケースについて、最も細かい格子の解の表面の要素の値を分布として返す。要素は最小と最大の隅 (mm) で表し、壁の要素を含む。局所的に細かくした格子では、凡例に要素の面内の一辺の範囲を示す。量は応力 (要素の8隅のvon Mises相当応力の最大)、層間の引張、変位の大きさ (8節点の最大)、温度 (8節点の最大) で、上限、基準値、格子の位置と、応力では判定しない近傍の印を持つ。分布は判定に使わない。
+解析は、3つの格子で解けたケースについて、最も細かい格子の解の表面の要素の値を分布として返す。要素は最小と最大の隅 (mm) で表し、壁の要素を含む。局所的に細かくした格子では、凡例に要素の面内の一辺の範囲を示す。量は応力 (要素の8隅のvon Mises相当応力の最大)、層間の引張、変位の大きさ (8節点の最大)、温度 (8節点の最大)、第1次固有振動モードの正規化振幅 (`mode_shape`、0〜1) で、上限、基準値、格子の位置と、応力では判定しない近傍の印を持つ。分布は判定に使わない。
 
 viewerは部品meshの頂点ごとに、要素の最も長い辺の1.5倍以内にある最も近い表面の要素の値を持たせ、三角形の内側を補間して描く。CADの三角形は平らな面で大きく、頂点の間の値が失われるため、分布を持つ部品の三角形を分ける。三角形の内側を格子間隔の4倍の間隔で標本化し、頂点からの線形補間との差が分布の値の範囲の5%を超えれば、最長の辺の中点で2つに分ける。値が一様な所は大きな三角形のまま残す。Raspberry Pi 4の欠陥版のviewerは、分布を加えて262 KBから約700 KBになる。一様な細分 (辺2 mm) では8 MBを超えた。値はu16に量子化して埋め込む。
 
