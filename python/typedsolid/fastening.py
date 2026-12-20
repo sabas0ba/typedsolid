@@ -78,6 +78,8 @@ def screw_fixing(
     tip_clearance_mm: float,
     boss_diameter_mm: float | None = None,
     boss_from_mm: float | None = None,
+    counterbore_mm: float | None = None,
+    counterbore_from_mm: float | None = None,
     insert: InsertSpec | None = None,
     after_step: str | None = None,
     release: Release | None = None,
@@ -87,7 +89,9 @@ def screw_fixing(
 
     directionは締め込む向き、seat_mmは頭が当たる面、joint_mmはclampとbaseの境目の
     軸方向の座標である。bossはboss_from_mmからjoint_mmまでの円柱で、bossを使わず
-    既存の肉に穴を開ける場合は省く。下穴はネジの先端からtip_clearance_mmだけ深くする。
+    既存の肉に穴を開ける場合は省く。counterbore_mmとcounterbore_from_mmを与えると、
+    clampの外側 (counterbore_from_mm) から座面 (seat_mm) まで頭を沈める座ぐり穴を開ける。
+    下穴はネジの先端からtip_clearance_mmだけ深くする。
     ドライバの掃引は、after_stepを終えた状態で座面から締め込みと逆向きに外まで抜く。
     after_stepを省きreleaseを与えると、ネジを外す状態 (release.after_step) で掃引する。
     clamp_keepoutsは、clampの部品の代わりや追加としてネジで締めるkeepoutのid。
@@ -96,6 +100,8 @@ def screw_fixing(
         raise ValueError(f"{id}: tip_clearance_mm must not be negative")
     if (boss_diameter_mm is None) != (boss_from_mm is None):
         raise ValueError(f"{id}: boss_diameter_mm and boss_from_mm are given together")
+    if (counterbore_mm is None) != (counterbore_from_mm is None):
+        raise ValueError(f"{id}: counterbore_mm and counterbore_from_mm are given together")
     sign = 1.0 if direction.startswith("plus") else -1.0
     axis = direction[-1]
     tip = seat_mm + sign * screw.length_mm
@@ -126,9 +132,21 @@ def screw_fixing(
     )
 
     clamp_features: tuple[Feature, ...] = ()
+    if counterbore_mm is not None and counterbore_from_mm is not None:
+        if not clamp:
+            raise ValueError(f"{id}: counterbore requires at least one clamp part")
+        if counterbore_mm < screw.head_mm:
+            raise ValueError(f"{id}: counterbore_mm must be at least ScrewSpec.head_mm")
+        if sign * (seat_mm - counterbore_from_mm) <= 0.0:
+            raise ValueError(f"{id}: seat_mm must lie beyond counterbore_from_mm along the direction")
     if clamp:
         span = _span(seat_mm - sign * CUT_OVERRUN_MM, joint_mm + sign * CUT_OVERRUN_MM)
         clamp_features = (Feature(f"{id}_through", Cylinder(axis, center, screw.through_mm / 2.0, span), "mount", "cut"),)
+        if counterbore_mm is not None and counterbore_from_mm is not None:
+            pocket_span = _span(counterbore_from_mm - sign * CUT_OVERRUN_MM, seat_mm)
+            clamp_features += (
+                Feature(f"{id}_counterbore", Cylinder(axis, center, counterbore_mm / 2.0, pocket_span), "mount", "cut"),
+            )
 
     radius = max(screw.head_mm, screw.driver_mm) / 2.0
     driver = Sweep(

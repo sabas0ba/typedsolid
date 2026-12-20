@@ -1,8 +1,8 @@
 """基板の寸法catalog。値はすべて公式資料が寸法線として与える数値に基づく。
 
 基板座標系はPCB外形の左下角を原点とし、長辺を+x、短辺を+y、PCB下面をz=0、
-部品側を+zとする。回転した配置は扱わない。IRのshapeが軸平行に限られるため、
-基板も同じ向きで置く前提とする。
+部品側を+zとする。modelへの配置では直角回転 (turn_deg = 0, 90, 180, 270°) と
+裏返し (upside_down) を指定でき、すべての形状を軸平行に保つ。
 
 資料が与えない値はNoneとし、推定で埋めない。Noneの項目を必要とする操作は、
 利用側に値を求めるか例外を送出する。出典は各entryのsourceが持つ。
@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from .model import Box, Clearance, Direction, Feature, Keepout, Vec2, Vec3, boss, hole
+from .transform import Placement, RightAngle
 
 __all__ = ["BOARDS", "Board", "BoardConnector", "MountingHole", "Source", "board", "board_ids"]
 
@@ -105,6 +106,36 @@ class Board:
             if not 0.0 <= item.offset_mm <= along:
                 raise ValueError(f"{self.id}: コネクタ {item.id} が辺の範囲外にある")
 
+    def placement(
+        self,
+        origin: Vec3 = (0.0, 0.0, 0.0),
+        *,
+        turn_deg: RightAngle = 0,
+        upside_down: bool = False,
+    ) -> Placement:
+        """基板座標系からmodel座標系への変換。
+
+        XY平面では回転・反転後の外接boxの最小隅 (xmin, ymin) を (origin[0], origin[1]) に合わせる。
+        Z方向ではPCBの基準面 (z_local = 0) を origin[2] に合わせる (upside_down=Falseなら [z0, z0+H]、
+        upside_down=Trueなら [z0-H, z0])。
+        """
+        z_dir: Direction = "minus_z" if upside_down else "plus_z"
+        raw = Placement(z_dir=z_dir, turn_deg=turn_deg)
+        footprint = raw.shape(Box((0.0, 0.0, 0.0), (self.length_mm, self.width_mm, 1.0)))
+        assert isinstance(footprint, Box)
+        return Placement(
+            origin=(origin[0] - footprint.min[0], origin[1] - footprint.min[1], origin[2]),
+            z_dir=z_dir,
+            turn_deg=turn_deg,
+        )
+
+    def size_xy(self, turn_deg: RightAngle = 0) -> Vec2:
+        """回転後のXY外形寸法 (x幅, y幅)。"""
+        Placement(turn_deg=turn_deg)
+        if turn_deg in (90, 270):
+            return (self.width_mm, self.length_mm)
+        return (self.length_mm, self.width_mm)
+
     def connector(self, id: str) -> BoardConnector:
         """idでコネクタを引く。未登録の場合は候補を添えて送出する。"""
         for item in self.connectors:
@@ -113,23 +144,59 @@ class Board:
         known = ", ".join(item.id for item in self.connectors) or "なし"
         raise KeyError(f"{self.id}: 未登録のコネクタid {id!r}。登録済み: {known}")
 
-    def connector_center(self, id: str, origin: Vec3, z_mm: float) -> Vec2:
-        """コネクタ中心のmodel座標を、edgeの軸に垂直な平面の2座標で返す。
+    def connector_direction(
+        self,
+        id: str,
+        *,
+        turn_deg: RightAngle = 0,
+        upside_down: bool = False,
+    ) -> Direction:
+        """配置後のコネクタのある辺のmodel座標系での外向き法線 (プラグを抜く向き)。"""
+        item = self.connector(id)
+        return self.placement(turn_deg=turn_deg, upside_down=upside_down).direction(item.edge)
+
+    def connector_center(
+        self,
+        id: str,
+        origin: Vec3,
+        z_mm: float,
+        *,
+        turn_deg: RightAngle = 0,
+        upside_down: bool = False,
+    ) -> Vec2:
+        """コネクタ中心のmodel座標を、配置後のedgeの軸に垂直な平面の2座標で返す。
 
         並びはCylinderのcenterと同じで、connector_openingのcenterにそのまま渡せる。
         z_mmはプラグ中心の高さのmodel座標で、資料が与えないため呼び出し側が決める。
         """
         item = self.connector(id)
-        x, y, _ = origin
-        along = (x if item.edge.endswith("_y") else y) + item.offset_mm
+        if item.edge == "minus_y":
+            local_xy = (item.offset_mm, 0.0)
+        elif item.edge == "plus_y":
+            local_xy = (item.offset_mm, self.width_mm)
+        elif item.edge == "minus_x":
+            local_xy = (0.0, item.offset_mm)
+        else:
+            local_xy = (self.length_mm, item.offset_mm)
+        tf = self.placement(origin, turn_deg=turn_deg, upside_down=upside_down)
+        point = tf.point((local_xy[0], local_xy[1], 0.0))
+        world_edge = tf.direction(item.edge)
+        along = point[0] if world_edge.endswith("_y") else point[1]
         return (along, z_mm)
 
-    def edge_position(self, edge: Direction, origin: Vec3 = (0.0, 0.0, 0.0)) -> float:
-        """基板の辺のmodel座標。開口のplug_spanやwall_spanを決める基準に使う。"""
+    def edge_position(
+        self,
+        edge: Direction,
+        origin: Vec3 = (0.0, 0.0, 0.0),
+        *,
+        turn_deg: RightAngle = 0,
+    ) -> float:
+        """配置後の基板の辺 (model座標系の向き) の座標。開口のplug_spanやwall_spanを決める基準に使う。"""
         x, y, _ = origin
+        span_x, span_y = self.size_xy(turn_deg)
         positions = {
-            "minus_x": x, "plus_x": x + self.length_mm,
-            "minus_y": y, "plus_y": y + self.width_mm,
+            "minus_x": x, "plus_x": x + span_x,
+            "minus_y": y, "plus_y": y + span_y,
         }
         if edge not in positions:
             raise ValueError(f"{self.id}: edgeはx又はy方向である必要がある")
@@ -148,10 +215,19 @@ class Board:
             )
         return self.overall_height_mm
 
-    def envelope(self, origin: Vec3 = (0.0, 0.0, 0.0), height_mm: float | None = None) -> Box:
-        """基板が占める直方体。originは基板座標系の原点に対応するmodel座標。"""
-        x, y, z = origin
-        return Box((x, y, z), (x + self.length_mm, y + self.width_mm, z + self.height(height_mm)))
+    def envelope(
+        self,
+        origin: Vec3 = (0.0, 0.0, 0.0),
+        height_mm: float | None = None,
+        *,
+        turn_deg: RightAngle = 0,
+        upside_down: bool = False,
+    ) -> Box:
+        """基板が占める直方体。"""
+        local = Box((0.0, 0.0, 0.0), (self.length_mm, self.width_mm, self.height(height_mm)))
+        placed = self.placement(origin, turn_deg=turn_deg, upside_down=upside_down).shape(local)
+        assert isinstance(placed, Box)
+        return placed
 
     def keepout(
         self,
@@ -161,20 +237,33 @@ class Board:
         clearance: Clearance | None = None,
         access: tuple[Direction, ...] = (),
         attached_to: str | None = None,
+        *,
+        turn_deg: RightAngle = 0,
+        upside_down: bool = False,
     ) -> Keepout:
-        """基板の占有領域をkeepoutとして返す。attached_toは基板を固定する部品のid。"""
+        """基板の占有領域をkeepoutとして返す。clearanceとaccessはmodel座標系の向きで指定する。"""
         return Keepout(
             id,
-            self.envelope(origin, height_mm),
+            self.envelope(origin, height_mm, turn_deg=turn_deg, upside_down=upside_down),
             clearance if clearance is not None else Clearance(),
             access,
             attached_to,
         )
 
-    def mount_centers(self, origin: Vec3 = (0.0, 0.0, 0.0)) -> tuple[Vec2, ...]:
-        """取付穴中心のmodel座標。z方向は呼び出し側が決める。"""
-        x, y, _ = origin
-        return tuple((x + item.center[0], y + item.center[1]) for item in self.mounting_holes)
+    def mount_centers(
+        self,
+        origin: Vec3 = (0.0, 0.0, 0.0),
+        *,
+        turn_deg: RightAngle = 0,
+        upside_down: bool = False,
+    ) -> tuple[Vec2, ...]:
+        """取付穴中心のmodel座標 (x, y)。z方向は呼び出し側が決める。"""
+        tf = self.placement(origin, turn_deg=turn_deg, upside_down=upside_down)
+        out: list[Vec2] = []
+        for item in self.mounting_holes:
+            px, py, _ = tf.point((item.center[0], item.center[1], 0.0))
+            out.append((px, py))
+        return tuple(out)
 
     def bosses(
         self,
@@ -182,11 +271,16 @@ class Board:
         diameter_mm: float,
         origin: Vec3 = (0.0, 0.0, 0.0),
         prefix: str = "pad",
+        *,
+        turn_deg: RightAngle = 0,
+        upside_down: bool = False,
     ) -> tuple[Feature, ...]:
         """各取付穴の位置に立てる支持pad。spanはz方向の範囲。"""
         return tuple(
             boss(f"{prefix}_{index}", "z", center, diameter_mm, span)
-            for index, center in enumerate(self.mount_centers(origin))
+            for index, center in enumerate(
+                self.mount_centers(origin, turn_deg=turn_deg, upside_down=upside_down)
+            )
         )
 
     def pilot_holes(
@@ -195,11 +289,16 @@ class Board:
         diameter_mm: float,
         origin: Vec3 = (0.0, 0.0, 0.0),
         prefix: str = "screw",
+        *,
+        turn_deg: RightAngle = 0,
+        upside_down: bool = False,
     ) -> tuple[Feature, ...]:
         """各取付穴の位置に開けるネジ下穴。spanはz方向の範囲。"""
         return tuple(
             hole(f"{prefix}_{index}", "z", center, diameter_mm, span)
-            for index, center in enumerate(self.mount_centers(origin))
+            for index, center in enumerate(
+                self.mount_centers(origin, turn_deg=turn_deg, upside_down=upside_down)
+            )
         )
 
 
