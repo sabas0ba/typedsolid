@@ -15,6 +15,12 @@
   const STATUS_ORDER = { fail: 0, not_evaluated: 1, pass: 2 };
   const STATUS_FILTERS = ["problems", "fail", "not_evaluated", "pass", "all"];
   const SORT_KEYS = ["severity", "rule", "target", "locations"];
+  const VIEW_PRESETS = Object.freeze({
+    iso: Object.freeze({ yaw: 35, pitch: 25 }),
+    top: Object.freeze({ yaw: 0, pitch: 89 }),
+    front: Object.freeze({ yaw: 0, pitch: 0 }),
+    right: Object.freeze({ yaw: 90, pitch: 0 }),
+  });
   const DEFAULT_STATE = Object.freeze({
     check: null,
     loc: null,
@@ -662,6 +668,24 @@
     return best;
   }
 
+  function boxDimensions(box) {
+    if (!box || !box.min || !box.max) {
+      return [0, 0, 0];
+    }
+    return [0, 1, 2].map((i) => Math.max(0, box.max[i] - box.min[i]));
+  }
+
+  function summarizeChecks(checks, plan) {
+    const scoped = filterChecks(checks, { status: "all", plan: plan || "" });
+    const counts = { pass: 0, fail: 0, not_evaluated: 0, total: scoped.length };
+    for (const item of scoped) {
+      if (Object.prototype.hasOwnProperty.call(counts, item.status)) {
+        counts[item.status] += 1;
+      }
+    }
+    return counts;
+  }
+
   return {
     AXES,
     COLOURMAPS,
@@ -671,7 +695,9 @@
     SCALES,
     SORT_KEYS,
     STATUS_FILTERS,
+    VIEW_PRESETS,
     boxCentre,
+    boxDimensions,
     boxEdges,
     clipPlane,
     clipQuad,
@@ -703,6 +729,7 @@
     rayBoxDistance,
     screenRay,
     sortChecks,
+    summarizeChecks,
     transformPoint,
     unionBoxes,
   };
