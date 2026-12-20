@@ -21,8 +21,8 @@ use crate::boxmesh::{Block, BoxMesh, Patch, Rank, face_axes};
 use crate::octree::{CORNERS, Cell, Tree};
 use crate::voxel::Grid;
 use crate::{
-    Anchor, Check, Location, MAX_LOCATIONS, Material, Model, Operation, Part, Rule, Shape, Status,
-    identifier,
+    Anchor, COORDINATE_LIMIT_MM, Check, Direction, Location, MAX_LOCATIONS, Material, Model,
+    Operation, Part, Rule, Shape, Status, identifier,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -59,7 +59,8 @@ pub struct Force {
     pub newtons: [f64; 3],
 }
 
-/// 部品1つの線形弾性の荷重ケース。
+/// 部品1つの線形弾性の荷重ケース。表面荷重に加え、自重・加速度荷重や定常温度場による熱膨張・
+/// 熱応力の連成を扱える。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StructuralCase {
@@ -67,7 +68,17 @@ pub struct StructuralCase {
     pub part: String,
     /// 変位を0に拘束する領域。
     pub supports: Vec<Region>,
+    #[serde(default)]
     pub forces: Vec<Force>,
+    /// 体積力として部品全体へ掛ける加速度 (例えば-Z向き1Gの自重は`[0, 0, -9.80665]`)。単位はm/s²。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceleration_m_per_s2: Option<[f64; 3]>,
+    /// 熱膨張・熱応力を連成する同じ部品の定常熱伝導ケースのid。`reference_temperature_c`と組で与える。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_case: Option<String>,
+    /// 熱ひずみが0となる基準温度。単位は°C。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_temperature_c: Option<f64>,
     /// 許容応力を割る安全率。1以上。
     pub safety_factor: f64,
     /// 許す最大の変位。省略すると変位を判定しない。単位はmm。
@@ -122,6 +133,64 @@ pub struct ThermalCase {
     pub voxel_mm: Option<f64>,
 }
 
+/// 部品1つの固有振動数 (モーダル) 解析のケース。拘束した部品の第1次固有振動数を求め、
+/// 下限`min_frequency_hz`以上であること、および指定した加振周波数帯と共振しないことを確かめる。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModalCase {
+    pub id: String,
+    pub part: String,
+    /// 変位を0に拘束する領域。
+    pub supports: Vec<Region>,
+    /// 第1次固有振動数に要求する下限。単位はHz。
+    pub min_frequency_hz: f64,
+    /// モータ回転数や駆動高調波などの既知の加振周波数一覧。単位はHz。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excitation_hz: Vec<f64>,
+    /// 各加振周波数`f_exc`に対して要求する相対離調余裕 `|f_1 - f_exc| / f_exc >= min_resonance_margin`。
+    /// `excitation_hz`を与える場合は必須。範囲は (0, 0.95]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_resonance_margin: Option<f64>,
+    /// 解析の格子間隔。省略するとpolicyの`voxel_mm`。2倍と4倍の格子でも解く。単位はmm。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voxel_mm: Option<f64>,
+}
+
+/// 収納物・搭載物 (工具、基板、ケーブル束など、部品として形状を持たない物) の質量と重心。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Payload {
+    pub id: String,
+    /// 質量。単位はg。
+    pub mass_g: f64,
+    /// 組立座標での重心。単位はmm。
+    pub center: [f64; 3],
+}
+
+fn default_down_direction() -> Direction {
+    Direction::MinusZ
+}
+
+/// 部品群と収納物を合わせた重心・接地凸包・静的転倒角の解析ケース。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StabilityCase {
+    pub id: String,
+    /// 一体で静止・転倒する部品のid一覧。
+    pub parts: Vec<String>,
+    /// 重力の向き。省略すると`minus_z`。
+    #[serde(default = "default_down_direction")]
+    pub down: Direction,
+    /// どの方向へ傾けても転倒しない最小静的転倒角の下限。単位は度。
+    pub min_tip_angle_deg: f64,
+    /// 収納物・搭載物の質量と重心。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub payloads: Vec<Payload>,
+    /// 体積と接地面を測る格子間隔。省略するとpolicyの`voxel_mm`。2倍と4倍の格子とも比べる。単位はmm。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voxel_mm: Option<f64>,
+}
+
 /// modelが持つ解析ケース。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -130,79 +199,33 @@ pub struct Analyses {
     pub structural: Vec<StructuralCase>,
     #[serde(default)]
     pub thermal: Vec<ThermalCase>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modal: Vec<ModalCase>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stability: Vec<StabilityCase>,
 }
 
 impl Analyses {
     pub fn is_empty(&self) -> bool {
-        self.structural.is_empty() && self.thermal.is_empty()
+        self.structural.is_empty()
+            && self.thermal.is_empty()
+            && self.modal.is_empty()
+            && self.stability.is_empty()
     }
 
     /// 参照先、値域、材料定数の有無を確かめる。
     pub(crate) fn validate(&self, model: &Model) -> Result<(), String> {
-        if self.structural.len() > MAX_CASES || self.thermal.len() > MAX_CASES {
+        if self.structural.len() > MAX_CASES
+            || self.thermal.len() > MAX_CASES
+            || self.modal.len() > MAX_CASES
+            || self.stability.len() > MAX_CASES
+        {
             return Err(format!(
-                "at most {MAX_CASES} structural and {MAX_CASES} thermal cases are supported"
+                "at most {MAX_CASES} analysis cases of each kind are supported"
             ));
         }
+        let temperature = |value: f64| value.is_finite() && (-273.15..=2000.0).contains(&value);
         let mut ids = BTreeSet::new();
-        for case in &self.structural {
-            let owner = format!("structural case {}", case.id);
-            if !identifier(&case.id) || !ids.insert(&case.id) {
-                return Err(format!(
-                    "invalid or duplicate analysis case id: {}",
-                    case.id
-                ));
-            }
-            validate_pitch(case.voxel_mm, &owner)?;
-            let part = case_part(model, &case.part, &owner)?;
-            let regions: Vec<&Region> = case
-                .supports
-                .iter()
-                .chain(case.forces.iter().map(|f| &f.region))
-                .collect();
-            validate_regions(model, part, &regions, &owner)?;
-            if case.supports.is_empty() || case.forces.is_empty() {
-                return Err(format!(
-                    "{owner}: at least one support and one force are required"
-                ));
-            }
-            for force in &case.forces {
-                if force
-                    .newtons
-                    .iter()
-                    .any(|v| !v.is_finite() || v.abs() > 1e7)
-                    || force.newtons.iter().all(|v| *v == 0.0)
-                {
-                    return Err(format!(
-                        "{owner}: force must be finite, non-zero and within 1e7 N"
-                    ));
-                }
-            }
-            if !case.safety_factor.is_finite() || !(1.0..=100.0).contains(&case.safety_factor) {
-                return Err(format!("{owner}: safety_factor must be in [1, 100]"));
-            }
-            if let Some(limit) = case.max_deflection_mm
-                && (!limit.is_finite() || limit <= 0.0 || limit > 1e3)
-            {
-                return Err(format!("{owner}: max_deflection_mm must be in (0, 1000]"));
-            }
-            let material = case_material(model, part, &owner)?;
-            if material.elastic.is_none() || material.allowable_stress_mpa.is_none() {
-                return Err(format!(
-                    "{owner}: material {} needs elastic and allowable_stress_mpa",
-                    material.id
-                ));
-            }
-            let layered = part
-                .adopted_plan()
-                .is_some_and(|plan| plan.process.layering().is_some());
-            if layered && material.interlayer_allowable_stress_mpa.is_none() {
-                return Err(format!(
-                    "{owner}: material {} needs interlayer_allowable_stress_mpa because part {} is built in layers",
-                    material.id, part.id
-                ));
-            }
-        }
         for case in &self.thermal {
             let owner = format!("thermal case {}", case.id);
             if !identifier(&case.id) || !ids.insert(&case.id) {
@@ -232,7 +255,6 @@ impl Analyses {
                     return Err(format!("{owner}: watts must be in [0, 10000]"));
                 }
             }
-            let temperature = |value: f64| value.is_finite() && (-273.15..=2000.0).contains(&value);
             for fixed in &case.fixed_temperatures {
                 if !temperature(fixed.celsius) {
                     return Err(format!("{owner}: celsius must be in [-273.15, 2000]"));
@@ -260,6 +282,228 @@ impl Analyses {
                     "{owner}: material {} needs thermal_conductivity_w_per_mk",
                     material.id
                 ));
+            }
+        }
+        for case in &self.structural {
+            let owner = format!("structural case {}", case.id);
+            if !identifier(&case.id) || !ids.insert(&case.id) {
+                return Err(format!(
+                    "invalid or duplicate analysis case id: {}",
+                    case.id
+                ));
+            }
+            validate_pitch(case.voxel_mm, &owner)?;
+            let part = case_part(model, &case.part, &owner)?;
+            let regions: Vec<&Region> = case
+                .supports
+                .iter()
+                .chain(case.forces.iter().map(|f| &f.region))
+                .collect();
+            validate_regions(model, part, &regions, &owner)?;
+            let has_load = !case.forces.is_empty()
+                || case.acceleration_m_per_s2.is_some()
+                || case.thermal_case.is_some();
+            if case.supports.is_empty() || !has_load {
+                return Err(format!(
+                    "{owner}: at least one support and at least one load (force, acceleration_m_per_s2, or thermal_case) are required"
+                ));
+            }
+            for force in &case.forces {
+                if force
+                    .newtons
+                    .iter()
+                    .any(|v| !v.is_finite() || v.abs() > 1e7)
+                    || force.newtons.iter().all(|v| *v == 0.0)
+                {
+                    return Err(format!(
+                        "{owner}: force must be finite, non-zero and within 1e7 N"
+                    ));
+                }
+            }
+            let material = case_material(model, part, &owner)?;
+            if let Some(acc) = case.acceleration_m_per_s2 {
+                if acc.iter().any(|v| !v.is_finite() || v.abs() > 1e5)
+                    || acc.iter().all(|v| *v == 0.0)
+                {
+                    return Err(format!(
+                        "{owner}: acceleration_m_per_s2 must be finite, non-zero and within 1e5 m/s²"
+                    ));
+                }
+                if material.density_kg_per_m3.is_none() {
+                    return Err(format!(
+                        "{owner}: material {} needs density_kg_per_m3 for acceleration_m_per_s2",
+                        material.id
+                    ));
+                }
+            }
+            if case.thermal_case.is_some() != case.reference_temperature_c.is_some() {
+                return Err(format!(
+                    "{owner}: thermal_case and reference_temperature_c must be given together"
+                ));
+            }
+            if let (Some(tc_id), Some(t_ref)) = (&case.thermal_case, case.reference_temperature_c) {
+                if !temperature(t_ref) {
+                    return Err(format!(
+                        "{owner}: reference_temperature_c must be in [-273.15, 2000]"
+                    ));
+                }
+                let thermal = self
+                    .thermal
+                    .iter()
+                    .find(|t| &t.id == tc_id)
+                    .ok_or_else(|| format!("{owner}: unknown thermal_case {tc_id}"))?;
+                if thermal.part != case.part {
+                    return Err(format!(
+                        "{owner}: thermal_case {tc_id} is on part {}, not {}",
+                        thermal.part, case.part
+                    ));
+                }
+                if material.thermal_expansion_per_k.is_none()
+                    || material.thermal_conductivity_w_per_mk.is_none()
+                {
+                    return Err(format!(
+                        "{owner}: material {} needs thermal_expansion_per_k and thermal_conductivity_w_per_mk",
+                        material.id
+                    ));
+                }
+            }
+            if !case.safety_factor.is_finite() || !(1.0..=100.0).contains(&case.safety_factor) {
+                return Err(format!("{owner}: safety_factor must be in [1, 100]"));
+            }
+            if let Some(limit) = case.max_deflection_mm
+                && (!limit.is_finite() || limit <= 0.0 || limit > 1e3)
+            {
+                return Err(format!("{owner}: max_deflection_mm must be in (0, 1000]"));
+            }
+            if material.elastic.is_none() || material.allowable_stress_mpa.is_none() {
+                return Err(format!(
+                    "{owner}: material {} needs elastic and allowable_stress_mpa",
+                    material.id
+                ));
+            }
+            let layered = part
+                .adopted_plan()
+                .is_some_and(|plan| plan.process.layering().is_some());
+            if layered && material.interlayer_allowable_stress_mpa.is_none() {
+                return Err(format!(
+                    "{owner}: material {} needs interlayer_allowable_stress_mpa because part {} is built in layers",
+                    material.id, part.id
+                ));
+            }
+        }
+        for case in &self.modal {
+            let owner = format!("modal case {}", case.id);
+            if !identifier(&case.id) || !ids.insert(&case.id) {
+                return Err(format!(
+                    "invalid or duplicate analysis case id: {}",
+                    case.id
+                ));
+            }
+            validate_pitch(case.voxel_mm, &owner)?;
+            let part = case_part(model, &case.part, &owner)?;
+            let regions: Vec<&Region> = case.supports.iter().collect();
+            validate_regions(model, part, &regions, &owner)?;
+            if case.supports.is_empty() {
+                return Err(format!("{owner}: at least one support is required"));
+            }
+            if !case.min_frequency_hz.is_finite()
+                || case.min_frequency_hz <= 0.0
+                || case.min_frequency_hz > 1e6
+            {
+                return Err(format!("{owner}: min_frequency_hz must be in (0, 1e6]"));
+            }
+            if case.excitation_hz.len() > MAX_REGIONS {
+                return Err(format!(
+                    "{owner}: at most {MAX_REGIONS} excitation frequencies are supported"
+                ));
+            }
+            for &freq in &case.excitation_hz {
+                if !freq.is_finite() || freq <= 0.0 || freq > 1e6 {
+                    return Err(format!(
+                        "{owner}: excitation_hz entries must be finite and in (0, 1e6]"
+                    ));
+                }
+            }
+            if !case.excitation_hz.is_empty() && case.min_resonance_margin.is_none() {
+                return Err(format!(
+                    "{owner}: min_resonance_margin is required when excitation_hz is non-empty"
+                ));
+            }
+            if let Some(margin) = case.min_resonance_margin
+                && (!margin.is_finite() || margin <= 0.0 || margin > 0.95)
+            {
+                return Err(format!(
+                    "{owner}: min_resonance_margin must be in (0, 0.95]"
+                ));
+            }
+            let material = case_material(model, part, &owner)?;
+            if material.elastic.is_none() || material.density_kg_per_m3.is_none() {
+                return Err(format!(
+                    "{owner}: material {} needs elastic and density_kg_per_m3",
+                    material.id
+                ));
+            }
+        }
+        for case in &self.stability {
+            let owner = format!("stability case {}", case.id);
+            if !identifier(&case.id) || !ids.insert(&case.id) {
+                return Err(format!(
+                    "invalid or duplicate analysis case id: {}",
+                    case.id
+                ));
+            }
+            validate_pitch(case.voxel_mm, &owner)?;
+            if case.parts.is_empty() {
+                return Err(format!("{owner}: at least one part is required"));
+            }
+            let mut seen_parts = BTreeSet::new();
+            for part_id in &case.parts {
+                if !seen_parts.insert(part_id) {
+                    return Err(format!("{owner}: duplicate part {part_id}"));
+                }
+                let part = case_part(model, part_id, &owner)?;
+                let material = case_material(model, part, &owner)?;
+                if material.density_kg_per_m3.is_none() {
+                    return Err(format!(
+                        "{owner}: material {} needs density_kg_per_m3",
+                        material.id
+                    ));
+                }
+            }
+            if !case.min_tip_angle_deg.is_finite()
+                || !(0.0..=89.0).contains(&case.min_tip_angle_deg)
+            {
+                return Err(format!("{owner}: min_tip_angle_deg must be in [0, 89]"));
+            }
+            if case.payloads.len() > MAX_REGIONS {
+                return Err(format!(
+                    "{owner}: at most {MAX_REGIONS} payloads are supported"
+                ));
+            }
+            let mut payload_ids = BTreeSet::new();
+            for payload in &case.payloads {
+                if !identifier(&payload.id) || !payload_ids.insert(&payload.id) {
+                    return Err(format!(
+                        "{owner}: invalid or duplicate payload id {}",
+                        payload.id
+                    ));
+                }
+                if !payload.mass_g.is_finite() || payload.mass_g <= 0.0 || payload.mass_g > 1e9 {
+                    return Err(format!(
+                        "{owner}: payload {} mass_g must be in (0, 1e9]",
+                        payload.id
+                    ));
+                }
+                if payload
+                    .center
+                    .iter()
+                    .any(|v| !v.is_finite() || v.abs() > COORDINATE_LIMIT_MM)
+                {
+                    return Err(format!(
+                        "{owner}: payload {} center must be finite and within ±{COORDINATE_LIMIT_MM:.0} mm",
+                        payload.id
+                    ));
+                }
             }
         }
         Ok(())
@@ -364,6 +608,22 @@ const NEGLIGIBLE_CHANGE: f64 = 0.01;
 /// 応力は、細分を進めると比が1を超えるが、粗い格子では1に近い値で縮んで見える。
 const MAX_SHRINK_RATIO: f64 = 0.7;
 
+/// 一辺1の立方体の要素で、点`xi` (0〜1) での三線形形状関数の値。
+fn shape_values(xi: [f64; 3]) -> [f64; 8] {
+    std::array::from_fn(|a| {
+        let corner = CORNERS[a];
+        (0..3)
+            .map(|axis| {
+                if corner[axis] == 1 {
+                    xi[axis]
+                } else {
+                    1.0 - xi[axis]
+                }
+            })
+            .product()
+    })
+}
+
 /// 一辺1の立方体の要素で、点`xi` (0〜1) での形状関数の勾配。
 fn shape_gradients(xi: [f64; 3]) -> [[f64; 3]; 8] {
     std::array::from_fn(|a| {
@@ -453,13 +713,15 @@ fn bubble_matrix(xi: [f64; 3], size: [f64; 3]) -> [[f64; 9]; 6] {
     g
 }
 
-/// ヤング率1の直方体の要素。ヤング率Eの要素では剛性がE倍となり、`internal`は変わらない。
+/// ヤング率1の直方体の要素。ヤング率Eの要素では剛性がE倍となり、`internal`と`k_aa_inv`は変わらない。
 struct BoxElement {
     size: [f64; 3],
     /// 非適合モードを静的縮約した剛性行列。
     stiffness: Vec<[f64; 24]>,
     /// 節点変位から非適合モードの振幅を求める行列。
     internal: [[f64; 24]; 9],
+    /// 非適合モード同士の剛性行列の逆行列。熱ひずみ勾配の静的縮約に使う。
+    k_aa_inv: [[f64; 9]; 9],
 }
 
 /// `A^T D C`の2×2×2 Gauss積分。`volume`は要素の体積である。
@@ -549,6 +811,7 @@ fn box_element(poisson: f64, size: [f64; 3]) -> BoxElement {
         size,
         stiffness,
         internal,
+        k_aa_inv: inverse,
     }
 }
 
@@ -592,7 +855,7 @@ const NOT_WALL: u8 = 3;
 
 /// 部品が点を含むか。追加の形状のいずれかに含まれ、除去の形状のいずれにも含まれない点で、
 /// 格子化 (`Grid::fill`) と同じ判定である。
-fn part_contains(part: &Part, point: [f64; 3]) -> bool {
+pub(crate) fn part_contains(part: &Part, point: [f64; 3]) -> bool {
     let inside = |operation: Operation| {
         part.features
             .iter()
@@ -636,8 +899,35 @@ fn column_index(grid: &Grid, axis: usize, b: usize, c: usize) -> usize {
 }
 
 impl Refinement {
-    /// 細かくする所も壁も無ければNone。
+    /// 強度のケース用の細分と壁の要素。細かくする所も壁も無ければNone。
     fn new(part: &Part, pitch: f64) -> Result<Option<Self>, Unsolved> {
+        Self::build(part, pitch, CELLS_ACROSS, 1, false, true).map(|(r, _)| r)
+    }
+
+    /// 熱のケース用の壁の要素と、`4·pitch`未満の壁でない細い部材の有無。薄い板を厚さ方向に1要素の
+    /// 六面体で表し、円柱の縁の1 cellの段差 (`r < 2`) を避ける。
+    fn thermal_walls(part: &Part, pitch: f64) -> Result<(Option<Self>, bool), Unsolved> {
+        Self::build(part, pitch, 1.0, 2, true, false)
+    }
+
+    /// 熱のケースで、壁でない細い棒・リブも八分木で細分する。
+    fn thermal_full(part: &Part, pitch: f64) -> Result<Option<Self>, Unsolved> {
+        Self::build(part, pitch, 2.0, 1, false, false).map(|(r, _)| r)
+    }
+
+    /// 固有振動数のケース用の壁の要素と細分。全体の曲げ・ねじり剛性と質量を保ち、局所応力集中の角細分は行わない。
+    fn modal(part: &Part, pitch: f64) -> Result<Option<Self>, Unsolved> {
+        Self::build(part, pitch, 1.5, 2, false, false).map(|(r, _)| r)
+    }
+
+    fn build(
+        part: &Part,
+        pitch: f64,
+        cells_across: f64,
+        min_wall_cells: u32,
+        only_walls: bool,
+        refine_corners: bool,
+    ) -> Result<(Option<Self>, bool), Unsolved> {
         let grid = Grid::rasterize_midpoint(part, pitch / 2.0).map_err(|reason| {
             format!(
                 "{reason} when measuring thickness at grid {} mm",
@@ -672,49 +962,64 @@ impl Refinement {
                 }
             }
         }
-        let limit = 4.0 * CELLS_ACROSS * pitch;
+        let limit = 4.0 * cells_across * pitch;
         let mut levels = vec![0u8; count];
         let mut walls = vec![NOT_WALL; count];
         let mut wall_levels = vec![0u8; count];
+        let mut sub_coarse_non_wall = false;
         for i in (0..count).filter(|i| grid.occupied[*i]) {
-            let r = [runs[0][i], runs[1][i], runs[2][i]].map(f64::from);
+            let raw = [runs[0][i], runs[1][i], runs[2][i]];
+            let r = raw.map(f64::from);
             let a = (0..3)
                 .min_by(|p, q| r[*p].total_cmp(&r[*q]))
                 .expect("three axes");
             let [b, c] = face_axes(a);
             let thin = r[a] * grid.pitch < limit;
-            if thin && r[b] >= PLATE_RATIO * r[a] && r[c] >= PLATE_RATIO * r[a] {
+            if thin
+                && raw[a] >= min_wall_cells
+                && r[b] >= PLATE_RATIO * r[a]
+                && r[c] >= PLATE_RATIO * r[a]
+            {
                 walls[i] = a as u8;
-                wall_levels[i] = level(r[b].min(r[c]) * grid.pitch / (4.0 * CELLS_ACROSS));
+                wall_levels[i] = level(r[b].min(r[c]) * grid.pitch / (4.0 * cells_across));
             } else {
-                levels[i] = level(r[a] * grid.pitch / (4.0 * CELLS_ACROSS));
+                if r[a] * grid.pitch < 4.0 * pitch {
+                    sub_coarse_non_wall = true;
+                }
+                if !only_walls {
+                    levels[i] = level(r[a] * grid.pitch / (4.0 * cells_across));
+                }
             }
         }
-        for feature in &part.features {
-            let Shape::Fillet { radius, .. } = feature.shape else {
-                continue;
-            };
-            let k = level(radius / (4.0 * CELLS_PER_RADIUS));
-            let (low, high) = feature.shape.aabb();
-            let ranges = cell_ranges(&grid, low.map(|v| v - radius), high.map(|v| v + radius));
-            for z in ranges[2].clone() {
-                for y in ranges[1].clone() {
-                    for x in ranges[0].clone() {
-                        let index = grid.index(x, y, z);
-                        if !grid.occupied[index] {
-                            continue;
-                        }
-                        if walls[index] == NOT_WALL {
-                            levels[index] = levels[index].max(k);
-                        } else {
-                            wall_levels[index] = wall_levels[index].max(k);
+        if refine_corners {
+            for feature in &part.features {
+                let extent = match feature.shape {
+                    Shape::Fillet { radius, .. } => radius,
+                    Shape::Chamfer { distances, .. } => distances[0].min(distances[1]),
+                    Shape::Box { .. } | Shape::Cylinder { .. } => continue,
+                };
+                let k = level(extent / (4.0 * CELLS_PER_RADIUS));
+                let (low, high) = feature.shape.aabb();
+                let ranges = cell_ranges(&grid, low.map(|v| v - extent), high.map(|v| v + extent));
+                for z in ranges[2].clone() {
+                    for y in ranges[1].clone() {
+                        for x in ranges[0].clone() {
+                            let index = grid.index(x, y, z);
+                            if !grid.occupied[index] {
+                                continue;
+                            }
+                            if walls[index] == NOT_WALL {
+                                levels[index] = levels[index].max(k);
+                            } else {
+                                wall_levels[index] = wall_levels[index].max(k);
+                            }
                         }
                     }
                 }
             }
         }
         if levels.iter().all(|l| *l == 0) && walls.iter().all(|w| *w == NOT_WALL) {
-            return Ok(None);
+            return Ok((None, sub_coarse_non_wall));
         }
         let columns = std::array::from_fn(|axis| {
             let [b, c] = face_axes(axis);
@@ -747,13 +1052,16 @@ impl Refinement {
             values.dedup();
             values
         });
-        Ok(Some(Self {
-            grid,
-            levels,
-            walls,
-            columns,
-            planes,
-        }))
+        Ok((
+            Some(Self {
+                grid,
+                levels,
+                walls,
+                columns,
+                planes,
+            }),
+            sub_coarse_non_wall,
+        ))
     }
 
     /// box (mm) に重なる、厚さを測ったcellの八分木の段の最大。
@@ -1632,9 +1940,17 @@ struct System<'a> {
     film: Vec<f64>,
 }
 
+/// 疎行列とAMG前処理を組み立てた連立方程式。
+struct AssembledSystem {
+    count: usize,
+    unknown: Vec<usize>,
+    rhs: Vec<f64>,
+    initial: Vec<f64>,
+    hierarchy: Option<Hierarchy>,
+}
+
 impl System<'_> {
-    /// 解き、節点ごとの値と共役勾配法の反復回数を返す。従属する節点の値は主節点から補間する。
-    fn solve(mut self, pitch: f64) -> Result<(Vec<f64>, usize), Unsolved> {
+    fn assemble(&self, pitch: f64) -> Result<AssembledSystem, Unsolved> {
         let boxes = &self.layout.boxes;
         let d = self.dofs;
         let nodes = boxes.positions.len();
@@ -1660,8 +1976,13 @@ impl System<'_> {
             ));
         }
         if count == 0 {
-            constraints.fill(d, &mut self.values);
-            return Ok((self.values, 0));
+            return Ok(AssembledSystem {
+                count: 0,
+                unknown,
+                rhs: Vec::new(),
+                initial: Vec::new(),
+                hierarchy: None,
+            });
         }
         // 要素ごとの、隅を展開した (主節点, 重み)。
         let expansions: Vec<[Vec<(usize, f64)>; 8]> = boxes
@@ -1833,20 +2154,38 @@ impl System<'_> {
                 nullspace.push(vector);
             }
         }
-        let hierarchy = Hierarchy::new(matrix, groups, nullspace);
-        let mut x = initial;
-        let Some(iterations) = hierarchy.solve(&rhs, &mut x) else {
+        Ok(AssembledSystem {
+            count,
+            unknown,
+            rhs,
+            initial,
+            hierarchy: Some(Hierarchy::new(matrix, groups, nullspace)),
+        })
+    }
+
+    /// 解き、節点ごとの値と共役勾配法の反復回数を返す。従属する節点の値は主節点から補間する。
+    fn solve(mut self, pitch: f64) -> Result<(Vec<f64>, usize), Unsolved> {
+        let boxes = &self.layout.boxes;
+        let d = self.dofs;
+        let nodes = boxes.positions.len();
+        let assembled = self.assemble(pitch)?;
+        let Some(hierarchy) = assembled.hierarchy else {
+            boxes.constraints.fill(d, &mut self.values);
+            return Ok((self.values, 0));
+        };
+        let mut x = assembled.initial;
+        let Some(iterations) = hierarchy.solve(&assembled.rhs, &mut x) else {
             return Err(format!("the solver did not converge at grid {pitch} mm"));
         };
         for node in 0..nodes {
             for c in 0..d {
-                let row = unknown[node * d + c];
+                let row = assembled.unknown[node * d + c];
                 if row != usize::MAX {
                     self.values[node * d + c] = x[row];
                 }
             }
         }
-        constraints.fill(d, &mut self.values);
+        boxes.constraints.fill(d, &mut self.values);
         Ok((self.values, iterations))
     }
 }
@@ -1921,7 +2260,7 @@ const MAX_SUPPORT_ROUNDS: usize = 8;
 fn supported_mesh(
     model: &Model,
     part: &Part,
-    case: &StructuralCase,
+    supports: &[Region],
     pitch: f64,
     refinement: Option<&Refinement>,
     reach: f64,
@@ -1938,7 +2277,7 @@ fn supported_mesh(
         let mut boundary = vec![false; boxes.blocks.len()];
         // 拘束の面に乗る従属する節点と、それを隅とする要素の一辺。
         let mut dependent = Vec::new();
-        for region in &case.supports {
+        for region in supports {
             let selected = region_patches(&layout, model, part, region, &patches, reach);
             let mut held = 0;
             for patch in &selected {
@@ -1993,6 +2332,90 @@ fn supported_mesh(
     }
 }
 
+/// 定常熱伝導の要素温度場を空間索引で引き、構造節点の位置で三線形補間する。
+struct ThermalField<'a> {
+    layout: &'a Layout,
+    nodal_c: &'a [f64],
+    bucket: f64,
+    index: HashMap<[i64; 3], Vec<usize>>,
+}
+
+impl<'a> ThermalField<'a> {
+    fn new(layout: &'a Layout, nodal_c: &'a [f64]) -> Self {
+        let bucket = layout
+            .boxes
+            .blocks
+            .iter()
+            .map(|b| (0..3).map(|a| b.high[a] - b.low[a]).fold(0.0, f64::max))
+            .fold(0.0, f64::max)
+            .max(1e-6);
+        let mut index: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+        for (e, block) in layout.boxes.blocks.iter().enumerate() {
+            let low: [i64; 3] = std::array::from_fn(|a| (block.low[a] / bucket).floor() as i64);
+            let high: [i64; 3] = std::array::from_fn(|a| (block.high[a] / bucket).floor() as i64);
+            for z in low[2]..=high[2] {
+                for y in low[1]..=high[1] {
+                    for x in low[0]..=high[0] {
+                        index.entry([x, y, z]).or_default().push(e);
+                    }
+                }
+            }
+        }
+        Self {
+            layout,
+            nodal_c,
+            bucket,
+            index,
+        }
+    }
+
+    fn temperature(&self, point: [f64; 3], fallback_c: f64) -> f64 {
+        let reach = self.bucket;
+        let low: [i64; 3] =
+            std::array::from_fn(|a| ((point[a] - reach) / self.bucket).floor() as i64);
+        let high: [i64; 3] =
+            std::array::from_fn(|a| ((point[a] + reach) / self.bucket).floor() as i64);
+        let mut best: Option<(f64, usize)> = None;
+        for z in low[2]..=high[2] {
+            for y in low[1]..=high[1] {
+                for x in low[0]..=high[0] {
+                    let Some(list) = self.index.get(&[x, y, z]) else {
+                        continue;
+                    };
+                    for &e in list {
+                        let block = &self.layout.boxes.blocks[e];
+                        let gap: f64 = (0..3)
+                            .map(|a| {
+                                (block.low[a] - point[a])
+                                    .max(point[a] - block.high[a])
+                                    .max(0.0)
+                                    .powi(2)
+                            })
+                            .sum();
+                        if best.is_none_or(|(g, _)| gap < g) {
+                            best = Some((gap, e));
+                            if gap == 0.0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let Some((_, e)) = best else {
+            return fallback_c;
+        };
+        let block = &self.layout.boxes.blocks[e];
+        let xi: [f64; 3] = std::array::from_fn(|a| {
+            let span = (block.high[a] - block.low[a]).max(1e-12);
+            ((point[a] - block.low[a]) / span).clamp(0.0, 1.0)
+        });
+        let weights = shape_values(xi);
+        let elem = &self.layout.boxes.elements[e];
+        (0..8).map(|a| weights[a] * self.nodal_c[elem[a]]).sum()
+    }
+}
+
 /// 格子間隔`pitch`の格子で解く。`exclusion`は、拘束と荷重の近傍として応力を判定しない範囲を
 /// 要素の面内の一辺に対する倍数で与える。
 #[allow(clippy::too_many_arguments)]
@@ -2012,7 +2435,7 @@ fn solve_elastic(
         fixed,
         mut boundary,
         ..
-    } = supported_mesh(model, part, case, pitch, refinement, reach)?;
+    } = supported_mesh(model, part, &case.supports, pitch, refinement, reach)?;
     let elastic = material.elastic.as_ref().expect("validated");
     let boxes = &layout.boxes;
     let nodes = boxes.positions.len();
@@ -2036,6 +2459,20 @@ fn solve_elastic(
             }
         }
     }
+    if let Some(acc) = case.acceleration_m_per_s2 {
+        // 密度kg/m³ = 1e-9 kg/mm³。1 kg · 1 m/s² = 1 Nなので要素体積V_e (mm³) の体積力はρ·1e-9·V_e·a (N)。
+        let density = material.density_kg_per_m3.expect("validated");
+        for (e, block) in boxes.blocks.iter().enumerate() {
+            let corner_mass_kg = density * 1e-9 * block.volume() / 8.0;
+            for &node in &boxes.elements[e] {
+                for (master, weight) in boxes.constraints.expand(node) {
+                    for c in 0..3 {
+                        rhs[3 * master + c] += corner_mass_kg * acc[c] * weight;
+                    }
+                }
+            }
+        }
+    }
     if floating(&layout, |node| fixed[3 * node]) {
         return Err(format!(
             "a connected piece of the part touches no support at grid {pitch} mm"
@@ -2051,6 +2488,64 @@ fn solve_elastic(
             })
         })
         .collect();
+    // 熱連成がある場合は同じ格子間隔・細分で温度場を解き、節点ごとの温度上昇ΔTと等価節点熱荷重を作る。
+    let thermal_coupling: Option<(Vec<f64>, Vec<[f64; 9]>, f64)> =
+        if let (Some(tc_id), Some(t_ref)) = (&case.thermal_case, case.reference_temperature_c) {
+            let tc = model
+                .analyses
+                .thermal
+                .iter()
+                .find(|t| &t.id == tc_id)
+                .expect("validated");
+            let thermal = solve_thermal(model, part, tc, material, pitch, refinement, reach)?;
+            let field = ThermalField::new(&thermal.layout, &thermal.nodal_c);
+            let delta_t: Vec<f64> = boxes
+                .positions
+                .iter()
+                .map(|p| field.temperature(*p, t_ref) - t_ref)
+                .collect();
+            let alpha_cte = material.thermal_expansion_per_k.expect("validated");
+            let bulk_alpha =
+                elastic.youngs_modulus_mpa * alpha_cte / (1.0 - 2.0 * elastic.poisson_ratio);
+            let gauss = gauss_points();
+            let gauss_shapes: [[f64; 8]; 8] = gauss.map(shape_values);
+            let mut bubble_forces = Vec::with_capacity(count);
+            for (e, elem) in boxes.elements.iter().enumerate() {
+                let kind = &kinds.table[element_kinds[e]];
+                let volume = boxes.blocks[e].volume();
+                let corner_dt: [f64; 8] = std::array::from_fn(|a| delta_t[elem[a]]);
+                let mut f_u = [0.0; 24];
+                let mut f_alpha = [0.0; 9];
+                for (gp, xi) in gauss.iter().enumerate() {
+                    let dt: f64 = (0..8).map(|a| gauss_shapes[gp][a] * corner_dt[a]).sum();
+                    let pressure = bulk_alpha * dt * (volume / 8.0);
+                    let b = strain_matrix(*xi, kind.size);
+                    for j in 0..24 {
+                        f_u[j] += pressure * (b[0][j] + b[1][j] + b[2][j]);
+                    }
+                    let g = bubble_matrix(*xi, kind.size);
+                    for m in 0..9 {
+                        f_alpha[m] += pressure * (g[0][m] + g[1][m] + g[2][m]);
+                    }
+                }
+                for (a, &node) in elem.iter().enumerate() {
+                    for c in 0..3 {
+                        let j = 3 * a + c;
+                        let condensed: f64 = f_u[j]
+                            + (0..9)
+                                .map(|m| kind.internal[m][j] * f_alpha[m])
+                                .sum::<f64>();
+                        for (master, weight) in boxes.constraints.expand(node) {
+                            rhs[3 * master + c] += condensed * weight;
+                        }
+                    }
+                }
+                bubble_forces.push(f_alpha);
+            }
+            Some((delta_t, bubble_forces, bulk_alpha))
+        } else {
+            None
+        };
     let matrices = kinds
         .table
         .iter()
@@ -2120,22 +2615,37 @@ fn solve_elastic(
         let kind = &kinds.table[element_kinds[e]];
         let mut mises_max = 0.0f64;
         let mut normal_max = 0.0f64;
-        let amplitude: [f64; 9] = std::array::from_fn(|m| {
+        let mut amplitude: [f64; 9] = std::array::from_fn(|m| {
             kind.internal[m]
                 .iter()
                 .zip(local.iter())
                 .map(|(r, u)| r * u)
                 .sum()
         });
-        for (b, g) in &corner_matrices[element_kinds[e]] {
+        if let Some((_, bubble_forces, _)) = &thermal_coupling {
+            let f_alpha = &bubble_forces[e];
+            for (m, amp) in amplitude.iter_mut().enumerate() {
+                *amp += (0..9)
+                    .map(|n| kind.k_aa_inv[m][n] * f_alpha[n])
+                    .sum::<f64>()
+                    / elastic.youngs_modulus_mpa;
+            }
+        }
+        for (corner_idx, (b, g)) in corner_matrices[element_kinds[e]].iter().enumerate() {
             let strain: [f64; 6] = std::array::from_fn(|i| {
                 let nodal: f64 = b[i].iter().zip(local.iter()).map(|(b, u)| b * u).sum();
                 let bubble: f64 = g[i].iter().zip(amplitude.iter()).map(|(g, a)| g * a).sum();
                 nodal + bubble
             });
-            let sigma: [f64; 6] = std::array::from_fn(|i| {
+            let mut sigma: [f64; 6] = std::array::from_fn(|i| {
                 elastic.youngs_modulus_mpa * (0..6).map(|m| d[i][m] * strain[m]).sum::<f64>()
             });
+            if let Some((delta_t, _, bulk_alpha)) = &thermal_coupling {
+                let thermal_sigma = bulk_alpha * delta_t[nodes[corner_idx]];
+                sigma[0] -= thermal_sigma;
+                sigma[1] -= thermal_sigma;
+                sigma[2] -= thermal_sigma;
+            }
             let [sx, sy, sz, tyz, txz, txy] = sigma;
             let mises = (0.5 * ((sx - sy).powi(2) + (sy - sz).powi(2) + (sz - sx).powi(2))
                 + 3.0 * (tyz * tyz + txz * txz + txy * txy))
@@ -2185,6 +2695,8 @@ fn solve_elastic(
 /// 1つの格子での定常熱伝導の解。
 struct ThermalSolution {
     layout: Layout,
+    /// 節点ごとの温度。熱弾性連成の補間にも使う。単位は°C。
+    nodal_c: Vec<f64>,
     /// 節点の温度の最大。単位は°C。
     max_c: f64,
     /// 要素の8節点の温度の最大。
@@ -2200,46 +2712,89 @@ fn solve_thermal(
     case: &ThermalCase,
     material: &Material,
     pitch: f64,
+    refinement: Option<&Refinement>,
     reach: f64,
 ) -> Result<ThermalSolution, Unsolved> {
-    let layout = mesh(part, pitch, None, &Pins::default(), MAX_ELEMENTS)?;
+    let mut pins = Pins::default();
+    let mut tried: HashSet<[i64; 3]> = HashSet::new();
+    let mut rounds = 0;
+    let (layout, patches, fixed, mut temperature) = loop {
+        let layout = mesh(part, pitch, refinement, &pins, MAX_ELEMENTS)?;
+        let boxes = &layout.boxes;
+        let n = boxes.positions.len();
+        let patches = boxes.exposed();
+        let mut fixed = vec![false; n];
+        let mut temperature = vec![0.0; n];
+        // 節点に固定した温度。異なる温度の領域が節点を共有すると、記述順で解が変わるため解かない。
+        let mut assigned: Vec<Option<f64>> = vec![None; n];
+        let mut dependent: Vec<(usize, f64, f64)> = Vec::new();
+        for item in &case.fixed_temperatures {
+            let selected = region_patches(&layout, model, part, &item.region, &patches, reach);
+            let mut held = 0;
+            for patch in &selected {
+                for node in patch_nodes(&layout, patch) {
+                    if boxes.constraints.is_dependent(node) {
+                        dependent.push((node, layout.pitch[patch.element], item.celsius));
+                        continue;
+                    }
+                    if let Some(other) = assigned[node]
+                        && other != item.celsius
+                    {
+                        return Err(format!(
+                            "fixed temperatures {other} °C and {} °C meet at the same surface at grid {pitch} mm",
+                            item.celsius
+                        ));
+                    }
+                    assigned[node] = Some(item.celsius);
+                    fixed[node] = true;
+                    temperature[node] = item.celsius;
+                    held += 1;
+                }
+            }
+            if held == 0 {
+                return Err(format!(
+                    "fixed temperature region {:?} covers no surface at grid {pitch} mm",
+                    item.region
+                ));
+            }
+        }
+        let mut hanging = 0;
+        for (node, side, celsius) in dependent {
+            let masters = boxes.constraints.masters(node);
+            for (master, _) in masters {
+                if let Some(other) = assigned[*master]
+                    && other != celsius
+                {
+                    return Err(format!(
+                        "fixed temperatures {other} °C and {celsius} °C meet at the same surface at grid {pitch} mm"
+                    ));
+                }
+            }
+            if masters.iter().all(|(m, _)| assigned[*m] == Some(celsius)) {
+                continue;
+            }
+            if let Some(lattice) = layout.lattice(boxes.positions[node])
+                && tried.insert(lattice)
+            {
+                pins.add(lattice, level_of((side / layout.unit).round() as i64));
+                hanging += 1;
+            }
+        }
+        if hanging == 0 {
+            break (layout, patches, fixed, temperature);
+        }
+        rounds += 1;
+        if rounds > MAX_SUPPORT_ROUNDS {
+            return Err(format!(
+                "a fixed temperature meets a change of cell size that refinement does not remove at grid {pitch} mm"
+            ));
+        }
+    };
     let boxes = &layout.boxes;
     // 熱伝導率はW/(m·K)で与えられ、mmの格子ではW/(mm·K)とする。
     let conductivity = material.thermal_conductivity_w_per_mk.expect("validated") / 1000.0;
     let n = boxes.positions.len();
     let count = boxes.blocks.len();
-    let patches = boxes.exposed();
-    let mut fixed = vec![false; n];
-    let mut temperature = vec![0.0; n];
-    // 節点に固定した温度。異なる温度の領域が節点を共有すると、記述順で解が変わるため解かない。
-    let mut assigned: Vec<Option<f64>> = vec![None; n];
-    for item in &case.fixed_temperatures {
-        let selected = region_patches(&layout, model, part, &item.region, &patches, reach);
-        if selected.is_empty() {
-            return Err(format!(
-                "fixed temperature region {:?} covers no surface at grid {pitch} mm",
-                item.region
-            ));
-        }
-        for patch in &selected {
-            for node in patch_nodes(&layout, patch) {
-                if boxes.constraints.is_dependent(node) {
-                    continue;
-                }
-                if let Some(other) = assigned[node]
-                    && other != item.celsius
-                {
-                    return Err(format!(
-                        "fixed temperatures {other} °C and {} °C meet at the same surface at grid {pitch} mm",
-                        item.celsius
-                    ));
-                }
-                assigned[node] = Some(item.celsius);
-                fixed[node] = true;
-                temperature[node] = item.celsius;
-            }
-        }
-    }
     let mut rhs = vec![0.0; n];
     let mut film = vec![0.0; n];
     // 1つの面は、最初に一致した対流の領域にだけ属する。
@@ -2353,10 +2908,532 @@ fn solve_thermal(
         .collect();
     Ok(ThermalSolution {
         layout,
+        nodal_c: temperature,
         max_c,
         cells,
         surface,
         iterations,
+    })
+}
+
+/// 1つの格子での固有振動数解析の解。
+struct ModalSolution {
+    layout: Layout,
+    /// 第1次固有振動数。単位はHz。
+    frequency_hz: f64,
+    /// 要素ごとの正規化モード振幅 (0〜1)。下限不足のとき腹の領域を検出箇所にする。
+    cells: Vec<(usize, f64)>,
+    /// 表面の要素の正規化モード振幅。viewerの分布表示に使う。
+    surface: Vec<(usize, f64)>,
+    iterations: usize,
+}
+
+/// 直方体要素の整合質量行列の重み `∫ N_a N_b dξ` (合計1)。
+fn consistent_mass_weights() -> [[f64; 8]; 8] {
+    std::array::from_fn(|a| {
+        std::array::from_fn(|b| {
+            (0..3)
+                .map(|axis| {
+                    if CORNERS[a][axis] == CORNERS[b][axis] {
+                        1.0 / 3.0
+                    } else {
+                        1.0 / 6.0
+                    }
+                })
+                .product()
+        })
+    })
+}
+
+const MAX_MODAL_STEPS: usize = 24;
+
+fn solve_modal(
+    model: &Model,
+    part: &Part,
+    case: &ModalCase,
+    material: &Material,
+    pitch: f64,
+    refinement: Option<&Refinement>,
+    reach: f64,
+) -> Result<ModalSolution, Unsolved> {
+    let Supported {
+        layout,
+        patches,
+        fixed,
+        ..
+    } = supported_mesh(model, part, &case.supports, pitch, refinement, reach)?;
+    if floating(&layout, |node| fixed[3 * node]) {
+        return Err(format!(
+            "a connected piece of the part touches no support at grid {pitch} mm"
+        ));
+    }
+    let elastic = material.elastic.as_ref().expect("validated");
+    let density = material.density_kg_per_m3.expect("validated");
+    let boxes = &layout.boxes;
+    let nodes = boxes.positions.len();
+    let dofs = 3 * nodes;
+    let count_elems = boxes.blocks.len();
+    let mut kinds: Kinds<BoxElement> = Kinds::new(1e-6 * layout.unit);
+    let element_kinds: Vec<usize> = boxes
+        .blocks
+        .iter()
+        .map(|block| {
+            kinds.index(block.size(), |size| {
+                box_element(elastic.poisson_ratio, size)
+            })
+        })
+        .collect();
+    let matrices = kinds
+        .table
+        .iter()
+        .map(|kind| {
+            kind.stiffness
+                .iter()
+                .flatten()
+                .map(|k| elastic.youngs_modulus_mpa * k)
+                .collect()
+        })
+        .collect();
+    let system = System {
+        layout: &layout,
+        dofs: 3,
+        kinds: element_kinds,
+        matrices,
+        fixed,
+        values: vec![0.0; dofs],
+        rhs: vec![0.0; dofs],
+        film: Vec::new(),
+    };
+    let assembled = system.assemble(pitch)?;
+    let (n_free, Some(hierarchy)) = (assembled.count, assembled.hierarchy.as_ref()) else {
+        return Err(format!(
+            "every node of part {} is fixed by supports at grid {pitch} mm",
+            part.id
+        ));
+    };
+    let weights = consistent_mass_weights();
+    let volumes: Vec<f64> = boxes.blocks.iter().map(Block::volume).collect();
+    let expansions: Vec<[Vec<(usize, f64)>; 8]> = boxes
+        .elements
+        .iter()
+        .map(|elem| std::array::from_fn(|a| boxes.constraints.expand(elem[a])))
+        .collect();
+    // 密度ρ·1e-12は一様な定数なので、反復中は体積ベースの幾何質量行列M̃ (mm³) を使い、
+    // 桁落ちを避けて最後にω² = λ̃ / (ρ·1e-12)へ換算する。
+    let apply_mass = |u: &[f64], out: &mut [f64]| {
+        let mut full_u = vec![0.0; dofs];
+        for node in 0..nodes {
+            for c in 0..3 {
+                let row = assembled.unknown[3 * node + c];
+                if row != usize::MAX {
+                    full_u[3 * node + c] = u[row];
+                }
+            }
+        }
+        boxes.constraints.fill(3, &mut full_u);
+        out.fill(0.0);
+        for (e, elem) in boxes.elements.iter().enumerate() {
+            let vol = volumes[e];
+            let mut local_u = [[0.0; 3]; 8];
+            for (b, &nb) in elem.iter().enumerate() {
+                local_u[b] = [full_u[3 * nb], full_u[3 * nb + 1], full_u[3 * nb + 2]];
+            }
+            for a in 0..8 {
+                let mut f_a = [0.0; 3];
+                for b in 0..8 {
+                    let w = vol * weights[a][b];
+                    for c in 0..3 {
+                        f_a[c] += w * local_u[b][c];
+                    }
+                }
+                for (master, weight) in &expansions[e][a] {
+                    for (c, &fc) in f_a.iter().enumerate() {
+                        let row = assembled.unknown[3 * master + c];
+                        if row != usize::MAX {
+                            out[row] += weight * fc;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let dot = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(p, q)| p * q).sum() };
+
+    // 決定的な2本の初期ベクトル。並進3軸とねじり成分を含め、対称断面でも最低次モードと直交しない。
+    let mut low = [f64::INFINITY; 3];
+    let mut high = [f64::NEG_INFINITY; 3];
+    for p in &boxes.positions {
+        for a in 0..3 {
+            low[a] = low[a].min(p[a]);
+            high[a] = high[a].max(p[a]);
+        }
+    }
+    let centre: [f64; 3] = std::array::from_fn(|a| 0.5 * (low[a] + high[a]));
+    let span = (0..3).map(|a| high[a] - low[a]).fold(1.0, f64::max);
+    let seed_vector = |variant: usize| -> Vec<f64> {
+        let mut vec = vec![0.0; n_free];
+        let base = if variant == 0 {
+            [1.0, 0.713, 0.531]
+        } else {
+            [-0.419, 0.887, -0.647]
+        };
+        let sign = if variant == 0 { 1.0 } else { -1.0 };
+        for node in 0..nodes {
+            let p = boxes.positions[node];
+            let rel: [f64; 3] = std::array::from_fn(|a| (p[a] - centre[a]) / span);
+            for c in 0..3 {
+                let row = assembled.unknown[3 * node + c];
+                if row != usize::MAX {
+                    let twist = 0.23 * rel[(c + 1) % 3] - 0.17 * rel[(c + 2) % 3];
+                    vec[row] = base[c] + sign * twist;
+                }
+            }
+        }
+        vec
+    };
+
+    let use_two = n_free >= 2;
+    let mut u0 = seed_vector(0);
+    let mut u1 = if use_two { seed_vector(1) } else { Vec::new() };
+    let mut mu0 = vec![0.0; n_free];
+    let mut mu1 = vec![0.0; if use_two { n_free } else { 0 }];
+    let mut v0 = vec![0.0; n_free];
+    let mut v1 = vec![0.0; if use_two { n_free } else { 0 }];
+    let mut kv0 = vec![0.0; n_free];
+    let mut kv1 = vec![0.0; if use_two { n_free } else { 0 }];
+    let mut prev_lambda = 0.0f64;
+    let mut lambda = 0.0f64;
+    let mut total_cg = 0usize;
+
+    for step in 0..MAX_MODAL_STEPS {
+        apply_mass(&u0, &mut mu0);
+        let n0 = dot(&u0, &mu0).max(0.0).sqrt();
+        if n0 <= 0.0 {
+            return Err(format!("zero modal mass at grid {pitch} mm"));
+        }
+        for i in 0..n_free {
+            u0[i] /= n0;
+            mu0[i] /= n0;
+        }
+        if step == 0 {
+            v0.fill(0.0);
+        } else if lambda > 0.0 {
+            for i in 0..n_free {
+                v0[i] = u0[i] / lambda;
+            }
+        }
+        let Some(it0) = hierarchy.solve(&mu0, &mut v0) else {
+            return Err(format!(
+                "modal inverse iteration did not converge at grid {pitch} mm"
+            ));
+        };
+        total_cg += it0;
+
+        if use_two {
+            let proj_u = dot(&u1, &mu0);
+            for i in 0..n_free {
+                u1[i] -= proj_u * u0[i];
+            }
+            apply_mass(&u1, &mut mu1);
+            let mut n1 = dot(&u1, &mu1).max(0.0).sqrt();
+            if n1 <= 1e-12 {
+                for (i, val) in u1.iter_mut().enumerate() {
+                    *val = ((i * 7919 + step * 104_729) % 1009) as f64 / 1009.0 - 0.5;
+                }
+                let p2 = dot(&u1, &mu0);
+                for i in 0..n_free {
+                    u1[i] -= p2 * u0[i];
+                }
+                apply_mass(&u1, &mut mu1);
+                n1 = dot(&u1, &mu1).max(f64::MIN_POSITIVE).sqrt();
+            }
+            for i in 0..n_free {
+                u1[i] /= n1;
+                mu1[i] /= n1;
+            }
+            if step == 0 {
+                v1.fill(0.0);
+            }
+            let Some(it1) = hierarchy.solve(&mu1, &mut v1) else {
+                return Err(format!(
+                    "modal subspace solver did not converge at grid {pitch} mm"
+                ));
+            };
+            total_cg += it1;
+
+            // (v0, v1) をM̃直交正規化して2×2 Rayleigh-Ritz射影 K̂ c = λ̃ c を解く。
+            apply_mass(&v0, &mut mu0);
+            let vn0 = dot(&v0, &mu0).max(f64::MIN_POSITIVE).sqrt();
+            for i in 0..n_free {
+                v0[i] /= vn0;
+                mu0[i] /= vn0;
+            }
+            let pv = dot(&v1, &mu0);
+            for i in 0..n_free {
+                v1[i] -= pv * v0[i];
+            }
+            apply_mass(&v1, &mut mu1);
+            let vn1 = dot(&v1, &mu1).max(0.0).sqrt();
+            hierarchy.apply(&v0, &mut kv0);
+            let k00 = dot(&v0, &kv0);
+            if vn1 > 1e-12 {
+                for val in &mut v1 {
+                    *val /= vn1;
+                }
+                hierarchy.apply(&v1, &mut kv1);
+                let k11 = dot(&v1, &kv1);
+                let k01 = 0.5 * (dot(&v0, &kv1) + dot(&v1, &kv0));
+                let avg = 0.5 * (k00 + k11);
+                let diff = 0.5 * (k00 - k11);
+                let disc = (diff * diff + k01 * k01).sqrt();
+                lambda = (avg - disc).max(0.0);
+                let theta = 0.5 * (-2.0 * k01).atan2(k11 - k00);
+                let (cs, sn) = (theta.cos(), theta.sin());
+                for i in 0..n_free {
+                    u0[i] = cs * v0[i] + sn * v1[i];
+                    u1[i] = -sn * v0[i] + cs * v1[i];
+                }
+            } else {
+                lambda = k00.max(0.0);
+                u0.copy_from_slice(&v0);
+            }
+        } else {
+            apply_mass(&v0, &mut mu0);
+            let vn0 = dot(&v0, &mu0).max(f64::MIN_POSITIVE).sqrt();
+            for val in &mut v0 {
+                *val /= vn0;
+            }
+            hierarchy.apply(&v0, &mut kv0);
+            lambda = dot(&v0, &kv0).max(0.0);
+            u0.copy_from_slice(&v0);
+        }
+
+        if step >= 2 && lambda > 0.0 && (lambda - prev_lambda).abs() <= 1e-7 * lambda {
+            break;
+        }
+        prev_lambda = lambda;
+    }
+
+    let omega_sq = lambda / (density * 1e-12);
+    let frequency_hz = omega_sq.max(0.0).sqrt() / (2.0 * std::f64::consts::PI);
+
+    let mut mode_full = vec![0.0; dofs];
+    for node in 0..nodes {
+        for c in 0..3 {
+            let row = assembled.unknown[3 * node + c];
+            if row != usize::MAX {
+                mode_full[3 * node + c] = u0[row];
+            }
+        }
+    }
+    boxes.constraints.fill(3, &mut mode_full);
+    let amp_node: Vec<f64> = (0..nodes)
+        .map(|n| {
+            (0..3)
+                .map(|c| mode_full[3 * n + c].powi(2))
+                .sum::<f64>()
+                .sqrt()
+        })
+        .collect();
+    let max_amp = amp_node.iter().copied().fold(0.0, f64::max).max(1e-30);
+    let cells: Vec<(usize, f64)> = boxes
+        .elements
+        .iter()
+        .enumerate()
+        .map(|(e, elem)| {
+            let val = elem
+                .iter()
+                .map(|&n| amp_node[n] / max_amp)
+                .fold(0.0, f64::max);
+            (e, val)
+        })
+        .collect();
+    let on_surface = surface_mask(count_elems, &patches);
+    let surface = cells
+        .iter()
+        .copied()
+        .filter(|(e, _)| on_surface[*e])
+        .collect();
+    Ok(ModalSolution {
+        layout,
+        frequency_hz,
+        cells,
+        surface,
+        iterations: total_cg,
+    })
+}
+
+/// 2次元点群の反時計回りの凸包 (Andrew's monotone chain)。
+fn convex_hull_2d(mut points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    points.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    points.dedup_by(|a, b| (a[0] - b[0]).abs() <= 1e-9 && (a[1] - b[1]).abs() <= 1e-9);
+    if points.len() <= 2 {
+        return points;
+    }
+    let cross = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| -> f64 {
+        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    };
+    let mut lower: Vec<[f64; 2]> = Vec::with_capacity(points.len());
+    for &p in &points {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+    let mut upper: Vec<[f64; 2]> = Vec::with_capacity(points.len());
+    for &p in points.iter().rev() {
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+/// 1つの格子での重心・転倒安定性解析の解。
+struct StabilitySolution {
+    label: String,
+    parts_mass_g: f64,
+    payload_mass_g: f64,
+    total_mass_g: f64,
+    center_of_mass: [f64; 3],
+    margin_mm: f64,
+    tip_angle_deg: f64,
+    ground_coord: f64,
+    critical_edge: ([f64; 2], [f64; 2]),
+}
+
+fn solve_stability(
+    model: &Model,
+    case: &StabilityCase,
+    pitch: f64,
+    refinements: &[Option<Refinement>],
+) -> Result<StabilitySolution, Unsolved> {
+    let down_axis = case.down.axis().index();
+    let [u_axis, v_axis] = case.down.axis().plane();
+    let down_positive = case.down.is_positive();
+
+    let mut parts_mass_g = 0.0f64;
+    let mut moment = [0.0f64; 3];
+    let mut min_low = f64::INFINITY;
+    let mut max_high = f64::NEG_INFINITY;
+    let mut min_pitch = f64::INFINITY;
+    let mut max_pitch = 0.0f64;
+    let mut part_layouts: Vec<Layout> = Vec::with_capacity(case.parts.len());
+
+    for (idx, part_id) in case.parts.iter().enumerate() {
+        let part = case_part(model, part_id, "")?;
+        let material = case_material(model, part, "")?;
+        let density = material.density_kg_per_m3.expect("validated");
+        let layout = mesh(
+            part,
+            pitch,
+            refinements[idx].as_ref(),
+            &Pins::default(),
+            MAX_ELEMENTS,
+        )?;
+        if layout.boxes.blocks.is_empty() {
+            return Err(format!("part {part_id} has no cells at grid {pitch} mm"));
+        }
+        let (lo, hi) = layout.pitches();
+        min_pitch = min_pitch.min(lo);
+        max_pitch = max_pitch.max(hi);
+        for block in &layout.boxes.blocks {
+            // 密度kg/m³ = 1e-6 g/mm³。
+            let m_g = density * 1e-6 * block.volume();
+            let c = block.centre();
+            parts_mass_g += m_g;
+            for a in 0..3 {
+                moment[a] += m_g * c[a];
+            }
+            min_low = min_low.min(block.low[down_axis]);
+            max_high = max_high.max(block.high[down_axis]);
+        }
+        part_layouts.push(layout);
+    }
+
+    let mut payload_mass_g = 0.0f64;
+    for payload in &case.payloads {
+        payload_mass_g += payload.mass_g;
+        for (m, &coord) in moment.iter_mut().zip(&payload.center) {
+            *m += payload.mass_g * coord;
+        }
+    }
+    let total_mass_g = parts_mass_g + payload_mass_g;
+    if total_mass_g <= 0.0 {
+        return Err(format!("total mass is zero at grid {pitch} mm"));
+    }
+    let center_of_mass = moment.map(|m| m / total_mass_g);
+    let ground_coord = if down_positive { max_high } else { min_low };
+    let com_height = if down_positive {
+        (ground_coord - center_of_mass[down_axis]).max(0.0)
+    } else {
+        (center_of_mass[down_axis] - ground_coord).max(0.0)
+    };
+
+    // 最下層 (局所cell間隔の0.75倍以内) に接する要素の底面4隅を集めて接地2次元凸包を作る。
+    let mut footprint_points: Vec<[f64; 2]> = Vec::new();
+    for layout in &part_layouts {
+        for (e, block) in layout.boxes.blocks.iter().enumerate() {
+            let gap = if down_positive {
+                ground_coord - block.high[down_axis]
+            } else {
+                block.low[down_axis] - ground_coord
+            };
+            if gap <= 0.75 * layout.pitch[e] + 1e-9 {
+                let (u0, u1) = (block.low[u_axis], block.high[u_axis]);
+                let (v0, v1) = (block.low[v_axis], block.high[v_axis]);
+                footprint_points.push([u0, v0]);
+                footprint_points.push([u1, v0]);
+                footprint_points.push([u0, v1]);
+                footprint_points.push([u1, v1]);
+            }
+        }
+    }
+    let hull = convex_hull_2d(footprint_points);
+    if hull.len() < 3 {
+        return Err(format!(
+            "resting footprint degenerates to fewer than 3 non-collinear points at grid {pitch} mm"
+        ));
+    }
+
+    let c2 = [center_of_mass[u_axis], center_of_mass[v_axis]];
+    let mut margin_mm = f64::INFINITY;
+    let mut critical_edge = (hull[0], hull[1]);
+    for i in 0..hull.len() {
+        let p0 = hull[i];
+        let p1 = hull[(i + 1) % hull.len()];
+        let du = p1[0] - p0[0];
+        let dv = p1[1] - p0[1];
+        let len = (du * du + dv * dv).sqrt();
+        if len <= 1e-12 {
+            continue;
+        }
+        // CCWの辺p0->p1に対する符号付き内側距離。正なら凸包の内部側にある。
+        let signed = (du * (c2[1] - p0[1]) - dv * (c2[0] - p0[0])) / len;
+        if signed < margin_mm {
+            margin_mm = signed;
+            critical_edge = (p0, p1);
+        }
+    }
+    let tip_angle_deg = if com_height <= 1e-12 {
+        if margin_mm > 0.0 { 90.0 } else { -90.0 }
+    } else {
+        margin_mm.atan2(com_height).to_degrees()
+    };
+    Ok(StabilitySolution {
+        label: range_label((min_pitch, max_pitch), 1.0),
+        parts_mass_g,
+        payload_mass_g,
+        total_mass_g,
+        center_of_mass,
+        margin_mm,
+        tip_angle_deg,
+        ground_coord,
+        critical_edge,
     })
 }
 
@@ -2506,6 +3583,16 @@ fn case_pitch(model: &Model, voxel_mm: Option<f64>) -> f64 {
     voxel_mm.unwrap_or(model.policy.voxel_mm)
 }
 
+/// 下限と比較する量 (固有振動数や静的転倒角) の3格子収束判定。細分で値が下がる向きにだけ安全側へ外挿する。
+fn converge_lower(values: [f64; 3], minimum: f64) -> Convergence {
+    let dual = converge(values.map(|v| -v), 0.0, -minimum);
+    Convergence {
+        change: dual.change,
+        judged: -dual.judged,
+        unconverged: dual.unconverged,
+    }
+}
+
 /// 分布として表示する量。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2517,6 +3604,8 @@ pub enum Quantity {
     /// 変位の大きさ。
     Deflection,
     Temperature,
+    /// 第1次固有振動モードの正規化変位振幅 (0〜1)。
+    ModeShape,
 }
 
 /// 部品の表面の要素に置いた解析の量。最も細かい格子の解の値 (外挿前) であり、判定には使わない。
@@ -3032,10 +4121,63 @@ pub fn evaluate_with_fields(model: &Model) -> Result<(Vec<Check>, Vec<Field>), S
         let pitch = case_pitch(model, case.voxel_mm);
         let reach = 2.0 * pitch;
         let target = format!("{}/temperature", case.id);
-        let solved = solve_three(|level| {
+        let reference = case
+            .convection
+            .iter()
+            .map(|c| c.ambient_c)
+            .chain(case.fixed_temperatures.iter().map(|t| t.celsius))
+            .fold(f64::MAX, f64::min);
+        let (wall_refinement, sub_coarse_non_wall, mut skipped) =
+            match Refinement::thermal_walls(part, pitch) {
+                Ok((refinement, sub)) => (refinement, sub, String::new()),
+                Err(reason) => (None, false, format!("; not refined locally: {reason}")),
+            };
+        let mut solved = solve_three(|level| {
             let h = f64::from(1u32 << level) * pitch;
-            solve_thermal(model, part, case, material, h, reach)
+            solve_thermal(
+                model,
+                part,
+                case,
+                material,
+                h,
+                wall_refinement.as_ref(),
+                reach,
+            )
         });
+        let needs_octree = match &solved {
+            Err(_) => true,
+            Ok([fine, middle, coarse]) => {
+                let values = [fine.max_c, middle.max_c, coarse.max_c];
+                let conv = converge(values, reference, case.max_temperature_c);
+                let base = values.into_iter().map(|v| (v - reference).abs()).fold(
+                    CONVERGENCE_FLOOR * (case.max_temperature_c - reference).abs(),
+                    f64::max,
+                );
+                let coarse_jump = if base == 0.0 {
+                    0.0
+                } else {
+                    (middle.max_c - coarse.max_c).abs() / base
+                };
+                conv.unconverged.is_some()
+                    || (sub_coarse_non_wall && coarse_jump > 2.0 * CONVERGENCE_TOLERANCE)
+            }
+        };
+        // 壁でない細い部材が4hの格子で消えるか断面を保てない場合は、八分木の細分も使って解き直す。
+        if needs_octree {
+            match Refinement::thermal_full(part, pitch) {
+                Ok(Some(full)) => {
+                    skipped.clear();
+                    solved = solve_three(|level| {
+                        let h = f64::from(1u32 << level) * pitch;
+                        solve_thermal(model, part, case, material, h, Some(&full), reach)
+                    });
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    skipped = format!("; not refined locally: {reason}");
+                }
+            }
+        }
         let [fine, middle, coarse] = match solved {
             Ok(solutions) => solutions,
             Err(reason) => {
@@ -3048,18 +4190,20 @@ pub fn evaluate_with_fields(model: &Model) -> Result<(Vec<Check>, Vec<Field>), S
                 continue;
             }
         };
-        // 周囲温度や固定温度からの上昇で収束を比べる。絶対温度では差が小さく見える。
-        let reference = case
-            .convection
-            .iter()
-            .map(|c| c.ambient_c)
-            .chain(case.fixed_temperatures.iter().map(|t| t.celsius))
-            .fold(f64::MAX, f64::min);
         let labels = [
             fine.layout.label(),
             middle.layout.label(),
             coarse.layout.label(),
         ];
+        let walls = if fine.layout.walls > 0 {
+            format!(
+                "; thin walls as one-element-thick plates in {} of {} elements",
+                fine.layout.walls,
+                fine.layout.pitch.len()
+            )
+        } else {
+            String::new()
+        };
         fields.push(field(
             &case.id,
             Quantity::Temperature,
@@ -3084,12 +4228,313 @@ pub fn evaluate_with_fields(model: &Model) -> Result<(Vec<Check>, Vec<Field>), S
             case.max_temperature_c,
             &fine.cells,
             &format!(
-                "part {}; {} CG iterations; air inside is the given ambient",
+                "part {}; {} CG iterations; air inside is the given ambient{walls}{skipped}",
                 part.id, fine.iterations
             ),
         ));
     }
+    for case in &model.analyses.modal {
+        let part = case_part(model, &case.part, "")?;
+        let material = case_material(model, part, "")?;
+        let pitch = case_pitch(model, case.voxel_mm);
+        let reach = 2.0 * pitch;
+        let target = format!("{}/frequency", case.id);
+        let (refinement, skipped) = match Refinement::modal(part, pitch) {
+            Ok(refinement) => (refinement, String::new()),
+            Err(reason) => (None, format!("; not refined locally: {reason}")),
+        };
+        let solved = solve_three(|level| {
+            let h = f64::from(1u32 << level) * pitch;
+            solve_modal(model, part, case, material, h, refinement.as_ref(), reach)
+        });
+        let [fine, middle, coarse] = match solved {
+            Ok(solutions) => solutions,
+            Err(reason) => {
+                checks.push(analysis_check(
+                    Rule::Modal,
+                    target,
+                    Status::NotEvaluated,
+                    format!("not evaluated: {reason}"),
+                ));
+                continue;
+            }
+        };
+        let labels = [
+            fine.layout.label(),
+            middle.layout.label(),
+            coarse.layout.label(),
+        ];
+        let walls = if fine.layout.walls > 0 {
+            format!(
+                "; thin walls as one-element-thick plates in {} of {} elements",
+                fine.layout.walls,
+                fine.layout.pitch.len()
+            )
+        } else {
+            String::new()
+        };
+        fields.push(field(
+            &case.id,
+            Quantity::ModeShape,
+            part,
+            "rel",
+            None,
+            0.0,
+            &fine.layout,
+            fine.surface
+                .iter()
+                .map(|(element, value)| (*element, *value, false)),
+        ));
+        let values = [fine.frequency_hz, middle.frequency_hz, coarse.frequency_hz];
+        let conv = converge_lower(values, case.min_frequency_hz);
+        let conv_upper = converge(values, 0.0, case.min_frequency_hz);
+        let f_low = conv.judged.min(fine.frequency_hz);
+        let f_high = conv_upper.judged.max(fine.frequency_hz);
+        let mut resonance_conflicts = Vec::new();
+        if let Some(margin) = case.min_resonance_margin {
+            for &f_exc in &case.excitation_hz {
+                let band_low = f_exc * (1.0 - margin);
+                let band_high = f_exc * (1.0 + margin);
+                if f_high > band_low && f_low < band_high {
+                    let sep = ((fine.frequency_hz - f_exc).abs() / f_exc) * 100.0;
+                    resonance_conflicts.push(format!(
+                        "resonates near excitation {f_exc:.2} Hz (separation {sep:.1}% < {:.1}% required band [{band_low:.2}, {band_high:.2}] Hz)",
+                        margin * 100.0
+                    ));
+                }
+            }
+        }
+        let excitation_note = if case.excitation_hz.is_empty() {
+            String::new()
+        } else if resonance_conflicts.is_empty() {
+            format!(
+                "; avoids {} excitation frequency band(s) by ≥{:.0}%",
+                case.excitation_hz.len(),
+                case.min_resonance_margin.unwrap_or(0.0) * 100.0
+            )
+        } else {
+            format!("; {}", resonance_conflicts.join("; "))
+        };
+        let summary = format!(
+            "fundamental frequency {:.2} Hz (grid {}), {:.2} Hz (grid {}), {:.2} Hz (grid {}); change {:.1}%; extrapolated {:.2} Hz; minimum {:.2} Hz{excitation_note}; part {}; {} CG iterations{walls}{skipped}",
+            values[0],
+            labels[0],
+            values[1],
+            labels[1],
+            values[2],
+            labels[2],
+            100.0 * conv.change,
+            conv.judged,
+            case.min_frequency_hz,
+            part.id,
+            fine.iterations,
+        );
+        if let Some(reason) = conv.unconverged {
+            checks.push(analysis_check(
+                Rule::Modal,
+                target,
+                Status::NotEvaluated,
+                format!("not evaluated: fundamental frequency {reason}; {summary}"),
+            ));
+            continue;
+        }
+        let passed = conv.judged >= case.min_frequency_hz && resonance_conflicts.is_empty();
+        let mut check = analysis_check(
+            Rule::Modal,
+            target,
+            if passed { Status::Pass } else { Status::Fail },
+            summary,
+        );
+        if !passed {
+            let mut mask = vec![false; fine.layout.pitch.len()];
+            for (element, amp) in &fine.cells {
+                if *amp >= 0.5 {
+                    mask[*element] = true;
+                }
+            }
+            let (locations, total) = fine.layout.locations(&mask);
+            check.message.push_str(&format!("; {total} location(s)"));
+            check.locations = locations;
+        }
+        checks.push(check);
+    }
+    for case in &model.analyses.stability {
+        let pitch = case_pitch(model, case.voxel_mm);
+        let target = format!("{}/tipping", case.id);
+        let mut refinements = Vec::with_capacity(case.parts.len());
+        let mut skipped = String::new();
+        for part_id in &case.parts {
+            let part = case_part(model, part_id, "")?;
+            match Refinement::thermal_walls(part, pitch) {
+                Ok((r, _)) => refinements.push(r),
+                Err(reason) => {
+                    if skipped.is_empty() {
+                        skipped = format!("; not refined locally: {reason}");
+                    }
+                    refinements.push(None);
+                }
+            }
+        }
+        let solved = solve_three(|level| {
+            let h = f64::from(1u32 << level) * pitch;
+            solve_stability(model, case, h, &refinements)
+        });
+        let [fine, middle, coarse] = match solved {
+            Ok(solutions) => solutions,
+            Err(reason) => {
+                checks.push(analysis_check(
+                    Rule::Stability,
+                    target,
+                    Status::NotEvaluated,
+                    format!("not evaluated: {reason}"),
+                ));
+                continue;
+            }
+        };
+        let values = [
+            fine.tip_angle_deg,
+            middle.tip_angle_deg,
+            coarse.tip_angle_deg,
+        ];
+        let conv = converge_lower(values, case.min_tip_angle_deg);
+        let com = fine.center_of_mass;
+        let summary = format!(
+            "tip angle {:.2} deg (grid {}), {:.2} deg (grid {}), {:.2} deg (grid {}); change {:.1}%; extrapolated {:.2} deg; minimum {:.2} deg; mass {:.2} g ({:.2} g parts + {:.2} g payloads); center of mass [{:.2}, {:.2}, {:.2}] mm; base margin {:.2} mm; down {}{skipped}",
+            values[0],
+            fine.label,
+            values[1],
+            middle.label,
+            values[2],
+            coarse.label,
+            100.0 * conv.change,
+            conv.judged,
+            case.min_tip_angle_deg,
+            fine.total_mass_g,
+            fine.parts_mass_g,
+            fine.payload_mass_g,
+            com[0],
+            com[1],
+            com[2],
+            fine.margin_mm,
+            case.down,
+        );
+        if let Some(reason) = conv.unconverged {
+            checks.push(analysis_check(
+                Rule::Stability,
+                target,
+                Status::NotEvaluated,
+                format!("not evaluated: tip angle {reason}; {summary}"),
+            ));
+            continue;
+        }
+        let passed = fine.margin_mm > 0.0 && conv.judged >= case.min_tip_angle_deg;
+        let mut check = analysis_check(
+            Rule::Stability,
+            target,
+            if passed { Status::Pass } else { Status::Fail },
+            summary,
+        );
+        if !passed {
+            let r = pitch.max(1.0);
+            let down_axis = case.down.axis().index();
+            let [u_axis, v_axis] = case.down.axis().plane();
+            let (p0, p1) = fine.critical_edge;
+            let mut edge_min = [0.0; 3];
+            let mut edge_max = [0.0; 3];
+            edge_min[down_axis] = fine.ground_coord - 0.5 * r;
+            edge_max[down_axis] = fine.ground_coord + 0.5 * r;
+            edge_min[u_axis] = p0[0].min(p1[0]) - 0.5 * r;
+            edge_max[u_axis] = p0[0].max(p1[0]) + 0.5 * r;
+            edge_min[v_axis] = p0[1].min(p1[1]) - 0.5 * r;
+            edge_max[v_axis] = p0[1].max(p1[1]) + 0.5 * r;
+            check.locations = vec![
+                Location {
+                    min: com.map(|v| v - r),
+                    max: com.map(|v| v + r),
+                },
+                Location {
+                    min: edge_min,
+                    max: edge_max,
+                },
+            ];
+            check.message.push_str("; 2 location(s)");
+        }
+        checks.push(check);
+    }
     Ok((checks, fields))
+}
+
+/// 寸法公差の熱膨張連成のために、指定した定常熱伝導ケースを3格子で解き、収束外挿した最高温度 (°C) を返す。
+/// 収束しない場合や解けない場合はErrを返し、呼び出し側で未評価 (`NotEvaluated`) とする。
+pub(crate) fn solve_thermal_judged_max_c(model: &Model, case_id: &str) -> Result<f64, String> {
+    let case = model
+        .analyses
+        .thermal
+        .iter()
+        .find(|c| c.id == case_id)
+        .ok_or_else(|| format!("unknown thermal_case {case_id}"))?;
+    let part = case_part(model, &case.part, "")?;
+    let material = case_material(model, part, "")?;
+    let pitch = case_pitch(model, case.voxel_mm);
+    let reach = 2.0 * pitch;
+    let reference = case
+        .convection
+        .iter()
+        .map(|c| c.ambient_c)
+        .chain(case.fixed_temperatures.iter().map(|t| t.celsius))
+        .fold(f64::MAX, f64::min);
+    let (wall_refinement, sub_coarse_non_wall) = match Refinement::thermal_walls(part, pitch) {
+        Ok((refinement, sub)) => (refinement, sub),
+        Err(_) => (None, false),
+    };
+    let mut solved = solve_three(|level| {
+        let h = f64::from(1u32 << level) * pitch;
+        solve_thermal(
+            model,
+            part,
+            case,
+            material,
+            h,
+            wall_refinement.as_ref(),
+            reach,
+        )
+    });
+    let needs_octree = match &solved {
+        Err(_) => true,
+        Ok([fine, middle, coarse]) => {
+            let values = [fine.max_c, middle.max_c, coarse.max_c];
+            let conv = converge(values, reference, case.max_temperature_c);
+            let base = values.into_iter().map(|v| (v - reference).abs()).fold(
+                CONVERGENCE_FLOOR * (case.max_temperature_c - reference).abs(),
+                f64::max,
+            );
+            let coarse_jump = if base == 0.0 {
+                0.0
+            } else {
+                (middle.max_c - coarse.max_c).abs() / base
+            };
+            conv.unconverged.is_some()
+                || (sub_coarse_non_wall && coarse_jump > 2.0 * CONVERGENCE_TOLERANCE)
+        }
+    };
+    if needs_octree && let Ok(Some(full)) = Refinement::thermal_full(part, pitch) {
+        solved = solve_three(|level| {
+            let h = f64::from(1u32 << level) * pitch;
+            solve_thermal(model, part, case, material, h, Some(&full), reach)
+        });
+    }
+    let [fine, middle, coarse] = solved?;
+    let conv = converge(
+        [fine.max_c, middle.max_c, coarse.max_c],
+        reference,
+        case.max_temperature_c,
+    );
+    if let Some(reason) = conv.unconverged {
+        return Err(format!(
+            "thermal_case {case_id} maximum temperature {reason}"
+        ));
+    }
+    Ok(conv.judged)
 }
 
 #[cfg(test)]
@@ -3139,6 +4584,9 @@ mod tests {
                 min_wall_mm: 0.5,
                 overhang_angle_deg: 45.0,
                 bridge_max_mm: 5.0,
+                max_support_ratio: None,
+                min_support_access_mm: None,
+                min_bed_area_mm2: None,
             },
             orientation: Orientation::facing(up),
             source: "test".into(),
@@ -3172,6 +4620,9 @@ mod tests {
             materials: vec![material()],
             snap_fits: vec![],
             connectors: vec![],
+            joints: vec![],
+            strap_holes: vec![],
+            tolerances: vec![],
             analyses: Analyses::default(),
             policy: Policy {
                 min_feature_mm: 0.001,
@@ -3200,6 +4651,9 @@ mod tests {
                 region: end(length),
                 newtons,
             }],
+            acceleration_m_per_s2: None,
+            thermal_case: None,
+            reference_temperature_c: None,
             safety_factor: 1.0,
             max_deflection_mm: Some(10.0),
             voxel_mm: None,
@@ -3458,6 +4912,9 @@ mod tests {
                 region: end(20.0 * scale),
                 newtons: [0.0, 0.0, -1.0],
             }],
+            acceleration_m_per_s2: None,
+            thermal_case: None,
+            reference_temperature_c: None,
             safety_factor: 1.0,
             max_deflection_mm: Some(10.0),
             voxel_mm: None,
@@ -3610,6 +5067,9 @@ mod tests {
                 },
                 newtons: [0.0, 0.0, -1.0],
             }],
+            acceleration_m_per_s2: None,
+            thermal_case: None,
+            reference_temperature_c: None,
             safety_factor: 1.0,
             max_deflection_mm: Some(10.0),
             voxel_mm: None,
@@ -3700,7 +5160,8 @@ mod tests {
         }];
         let part = &model.parts[0];
         let refinement = Refinement::new(part, 0.5).unwrap();
-        let supported = supported_mesh(&model, part, &case, 0.5, refinement.as_ref(), 1.0).unwrap();
+        let supported =
+            supported_mesh(&model, part, &case.supports, 0.5, refinement.as_ref(), 1.0).unwrap();
         assert!(supported.rounds > 0);
         assert_eq!(supported.layout.walls, 0);
         let geometry = &supported.layout.boxes;
@@ -3961,5 +5422,390 @@ mod tests {
         let mut with_constants = value;
         with_constants["materials"][0]["thermal_conductivity_w_per_mk"] = 1.0.into();
         assert!(Model::from_json(&with_constants.to_string()).is_err());
+    }
+
+    #[test]
+    fn thin_plate_thermal_conduction_uses_wall_elements() {
+        // 厚さ1.2 mmは格子0.5、1、2 mmのいずれにも揃わず、4h = 2 mm未満である。
+        // 壁の要素が真の厚さ1.2 mmを保ち、1次元熱伝導 T(0) = 20 + 0.12·20/(1e-3·10·1.2) = 220 °C と一致する。
+        let mut model = bar(20.0, 10.0, 1.2, molding());
+        model.analyses.thermal.push(ThermalCase {
+            id: "thin_plate".into(),
+            part: "bar".into(),
+            heat_inputs: vec![HeatInput {
+                region: end(0.0),
+                watts: 0.12,
+            }],
+            fixed_temperatures: vec![FixedTemperature {
+                region: end(20.0),
+                celsius: 20.0,
+            }],
+            convection: vec![],
+            max_temperature_c: 250.0,
+            voxel_mm: Some(0.5),
+        });
+        let checks = evaluate(&model).unwrap();
+        let check = find(&checks, "thin_plate/temperature");
+        assert_eq!(check.status, Status::Pass, "{}", check.message);
+        assert!(
+            check
+                .message
+                .contains("thin walls as one-element-thick plates in"),
+            "{}",
+            check.message
+        );
+        let maximum = value(check, "maximum temperature");
+        assert!((maximum - 220.0).abs() < 0.05, "{}", check.message);
+    }
+
+    #[test]
+    fn thin_rod_thermal_conduction_refines_when_coarse_grid_distorts_section() {
+        // 断面1.5×1.5 mm、長さ4 mmの細い棒。y, zを0.25..1.75に置くと、一様な格子0.5、1、2 mmでは
+        // 断面積が2.25、1、4 mm²と歪むが、八分木の細分へ切り替わり、
+        // T(0) = 20 + 0.1125·4/(1e-3·2.25) = 220 °C と一致する。
+        let mut model = bar(4.0, 1.5, 1.5, molding());
+        model.parts[0].features[0].shape = Shape::Box {
+            min: [0.0, 0.25, 0.25],
+            max: [4.0, 1.75, 1.75],
+        };
+        let face = |x: f64| Region::Box {
+            min: [x - 0.01, -1.0, -1.0],
+            max: [x + 0.01, 100.0, 100.0],
+        };
+        model.analyses.thermal.push(ThermalCase {
+            id: "thin_rod".into(),
+            part: "bar".into(),
+            heat_inputs: vec![HeatInput {
+                region: face(0.0),
+                watts: 0.1125,
+            }],
+            fixed_temperatures: vec![FixedTemperature {
+                region: face(4.0),
+                celsius: 20.0,
+            }],
+            convection: vec![],
+            max_temperature_c: 250.0,
+            voxel_mm: Some(0.5),
+        });
+        let checks = evaluate(&model).unwrap();
+        let check = find(&checks, "thin_rod/temperature");
+        assert_eq!(check.status, Status::Pass, "{}", check.message);
+        let maximum = value(check, "maximum temperature");
+        assert!((maximum - 220.0).abs() < 0.05, "{}", check.message);
+    }
+
+    #[test]
+    fn thin_walled_shell_coupled_to_block_solves_thermal_on_three_grids() {
+        // 厚さ1.5 mmの底板と壁に塊の台座が接する薄肉筐体。4h = 2.0 mmより薄いが壁要素と結合で収束する。
+        let mut model = bar(24.0, 24.0, 1.5, molding());
+        model.parts[0].features.push(Feature {
+            id: "wall".into(),
+            role: Role::Wall,
+            operation: Operation::Add,
+            shape: Shape::Box {
+                min: [0.0, 0.0, 1.5],
+                max: [1.5, 24.0, 12.0],
+            },
+        });
+        model.parts[0].features.push(Feature {
+            id: "pad".into(),
+            role: Role::Mount,
+            operation: Operation::Add,
+            shape: Shape::Box {
+                min: [9.0, 9.0, 1.5],
+                max: [15.0, 15.0, 6.0],
+            },
+        });
+        model.analyses.thermal.push(ThermalCase {
+            id: "shell_heat".into(),
+            part: "bar".into(),
+            heat_inputs: vec![HeatInput {
+                region: Region::Box {
+                    min: [8.9, 8.9, 5.9],
+                    max: [15.1, 15.1, 6.1],
+                },
+                watts: 0.05,
+            }],
+            fixed_temperatures: vec![],
+            convection: vec![Convection {
+                region: Region::Surface,
+                h_w_per_m2k: 10.0,
+                ambient_c: 25.0,
+            }],
+            max_temperature_c: 80.0,
+            voxel_mm: Some(0.5),
+        });
+        let (checks, fields) = evaluate_with_fields(&model).unwrap();
+        let check = find(&checks, "shell_heat/temperature");
+        assert_eq!(check.status, Status::Pass, "{}", check.message);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].quantity, Quantity::Temperature);
+    }
+
+    #[test]
+    fn gravity_body_load_matches_uniform_cantilever_theory() {
+        // 長さ30 mm、断面6×6 mmの梁に加速度-1000 m/s² (約102 G)、密度2000 kg/m³を掛ける。
+        // 単位長さ荷重 w = ρ·1e-9·A·a = 2000·1e-9·36·1000 = 0.072 N/mm。
+        // 先端たわみは wL⁴/(8EI) + せん断項 wL²/(2κGA)。
+        let mut model = bar(30.0, 6.0, 6.0, molding());
+        model.materials[0].density_kg_per_m3 = Some(2000.0);
+        model.analyses.structural.push(StructuralCase {
+            id: "gravity".into(),
+            part: "bar".into(),
+            supports: vec![end(0.0)],
+            forces: vec![],
+            acceleration_m_per_s2: Some([0.0, 0.0, -1000.0]),
+            thermal_case: None,
+            reference_temperature_c: None,
+            safety_factor: 1.0,
+            max_deflection_mm: Some(10.0),
+            voxel_mm: None,
+        });
+        let checks = evaluate(&model).unwrap();
+        let deflection = find(&checks, "gravity/deflection");
+        assert_eq!(deflection.status, Status::Pass, "{}", deflection.message);
+        let w = 2000.0 * 1e-9 * 36.0 * 1000.0;
+        let inertia = 6f64.powi(4) / 12.0;
+        let expected = w * 30f64.powi(4) / (8.0 * E_MPA * inertia)
+            + w * 30f64.powi(2) / (2.0 * (5.0 / 6.0) * (E_MPA / 2.0) * 36.0);
+        let delta = value(deflection, "deflection");
+        assert!(
+            (delta - expected).abs() / expected < 0.03,
+            "expected {expected}: {}",
+            deflection.message
+        );
+    }
+
+    #[test]
+    fn thermo_elastic_coupling_matches_free_expansion_warpage_and_clamped_stress() {
+        // 長さ20 mm、断面6×6 mmの棒 (α = 1e-4 /K、E = 1000 MPa、ν = 0) を20 °Cから70 °C (ΔT = 50 K) に温める。
+        // 1) 一端固定の自由熱膨張: 先端角の変位 √(0.1² + 0.03² + 0.03²) ≈ 0.1086 mm。
+        // 2) 両端固定の拘束熱膨張: 軸圧縮応力 E·α·ΔT = 5.0 MPa。
+        // 3) 厚さ方向の温度勾配 (z=0が20 °C、z=6が70 °C): 熱反りたわみ α·ΔT·L²/(2h) = 1e-4·50·400/(12) ≈ 0.1667 mm。
+        let mut model = bar(20.0, 6.0, 6.0, molding());
+        model.materials[0].thermal_expansion_per_k = Some(1e-4);
+        model.analyses.thermal.push(ThermalCase {
+            id: "warm".into(),
+            part: "bar".into(),
+            heat_inputs: vec![],
+            fixed_temperatures: vec![FixedTemperature {
+                region: end(0.0),
+                celsius: 70.0,
+            }],
+            convection: vec![],
+            max_temperature_c: 100.0,
+            voxel_mm: None,
+        });
+        model.analyses.thermal.push(ThermalCase {
+            id: "gradient".into(),
+            part: "bar".into(),
+            heat_inputs: vec![],
+            fixed_temperatures: vec![
+                FixedTemperature {
+                    region: Region::Box {
+                        min: [-1.0, -1.0, -0.1],
+                        max: [21.0, 7.0, 0.1],
+                    },
+                    celsius: 20.0,
+                },
+                FixedTemperature {
+                    region: Region::Box {
+                        min: [-1.0, -1.0, 5.9],
+                        max: [21.0, 7.0, 6.1],
+                    },
+                    celsius: 70.0,
+                },
+            ],
+            convection: vec![],
+            max_temperature_c: 100.0,
+            voxel_mm: None,
+        });
+        model.analyses.structural.push(StructuralCase {
+            id: "free_expand".into(),
+            part: "bar".into(),
+            supports: vec![end(0.0)],
+            forces: vec![],
+            acceleration_m_per_s2: None,
+            thermal_case: Some("warm".into()),
+            reference_temperature_c: Some(20.0),
+            safety_factor: 1.0,
+            max_deflection_mm: Some(1.0),
+            voxel_mm: None,
+        });
+        model.analyses.structural.push(StructuralCase {
+            id: "clamped_expand".into(),
+            part: "bar".into(),
+            supports: vec![end(0.0), end(20.0)],
+            forces: vec![],
+            acceleration_m_per_s2: None,
+            thermal_case: Some("warm".into()),
+            reference_temperature_c: Some(20.0),
+            safety_factor: 1.0,
+            max_deflection_mm: Some(1.0),
+            voxel_mm: None,
+        });
+        model.analyses.structural.push(StructuralCase {
+            id: "warpage".into(),
+            part: "bar".into(),
+            supports: vec![end(0.0)],
+            forces: vec![],
+            acceleration_m_per_s2: None,
+            thermal_case: Some("gradient".into()),
+            reference_temperature_c: Some(20.0),
+            safety_factor: 1.0,
+            max_deflection_mm: Some(1.0),
+            voxel_mm: None,
+        });
+        let checks = evaluate(&model).unwrap();
+        let free_def = find(&checks, "free_expand/deflection");
+        assert_eq!(free_def.status, Status::Pass, "{}", free_def.message);
+        let delta = value(free_def, "deflection");
+        let expected_corner = (0.1_f64.powi(2) + 0.03_f64.powi(2) + 0.03_f64.powi(2)).sqrt();
+        assert!(
+            (delta - expected_corner).abs() < 0.01,
+            "expected {expected_corner} mm: {}",
+            free_def.message
+        );
+
+        let clamped_stress = find(&checks, "clamped_expand/stress");
+        assert_eq!(
+            clamped_stress.status,
+            Status::Pass,
+            "{}",
+            clamped_stress.message
+        );
+        let sigma = value(clamped_stress, "von Mises stress");
+        // 両端の3方向拘束によりx = 4 mm断面には1次元軸応力5.0 MPaに端面横拘束の寄与が約1割加わる。
+        assert!(
+            sigma > 4.9 && sigma < 5.7,
+            "expected ~5.0..5.6 MPa: {}",
+            clamped_stress.message
+        );
+
+        let warp_def = find(&checks, "warpage/deflection");
+        assert_eq!(warp_def.status, Status::Pass, "{}", warp_def.message);
+        let warp = value(warp_def, "deflection");
+        assert!(
+            warp > 0.14 && warp < 0.22,
+            "expected thermal warpage ~0.18 mm: {}",
+            warp_def.message
+        );
+    }
+
+    #[test]
+    fn modal_cantilever_matches_analytical_fundamental_frequency() {
+        // 長さ48 mm、断面12×12 mmの片持ち梁 (E = 1000 MPa = 1e9 Pa、ν = 0、ρ = 1250 kg/m³、voxel_mm = 1.0)。
+        // Euler-Bernoulli理論値 f₁ = (1.875104² / (2π L²)) · √(EI / (ρA)) ≈ 752.5 Hz。
+        // 太さ比 h/L = 0.25 の回転慣性・せん断変形により3次元弾性の厳密値は約720〜730 Hzになる。
+        let mut model = bar(48.0, 12.0, 12.0, molding());
+        model.materials[0].density_kg_per_m3 = Some(1250.0);
+        model.analyses.modal.push(ModalCase {
+            id: "vibe_pass".into(),
+            part: "bar".into(),
+            supports: vec![end(0.0)],
+            min_frequency_hz: 600.0,
+            excitation_hz: vec![200.0, 1200.0],
+            min_resonance_margin: Some(0.25),
+            voxel_mm: Some(1.0),
+        });
+        model.analyses.modal.push(ModalCase {
+            id: "vibe_fail".into(),
+            part: "bar".into(),
+            supports: vec![end(0.0)],
+            min_frequency_hz: 900.0,
+            excitation_hz: vec![],
+            min_resonance_margin: None,
+            voxel_mm: Some(1.0),
+        });
+        model.analyses.modal.push(ModalCase {
+            id: "motor_resonance_fail".into(),
+            part: "bar".into(),
+            supports: vec![end(0.0)],
+            min_frequency_hz: 300.0,
+            excitation_hz: vec![720.0],
+            min_resonance_margin: Some(0.20),
+            voxel_mm: Some(1.0),
+        });
+        let (checks, fields) = evaluate_with_fields(&model).unwrap();
+        let modal = find(&checks, "vibe_pass/frequency");
+        assert_eq!(modal.status, Status::Pass, "{}", modal.message);
+        let e_pa = E_MPA * 1e6;
+        let l_m = 0.048_f64;
+        let b_m = 0.012_f64;
+        let i_m4 = b_m.powi(4) / 12.0;
+        let a_m2 = b_m * b_m;
+        let euler_hz = (1.875_104_07f64.powi(2) / (2.0 * std::f64::consts::PI * l_m * l_m))
+            * (e_pa * i_m4 / (1250.0 * a_m2)).sqrt();
+        let freq = value(modal, "fundamental frequency");
+        assert!(
+            freq > 0.90 * euler_hz && freq < 1.02 * euler_hz,
+            "euler {euler_hz} Hz vs solved {freq} Hz: {}",
+            modal.message
+        );
+        let failed = find(&checks, "vibe_fail/frequency");
+        assert_eq!(failed.status, Status::Fail, "{}", failed.message);
+        assert!(!failed.locations.is_empty());
+
+        let resonance = find(&checks, "motor_resonance_fail/frequency");
+        assert_eq!(resonance.status, Status::Fail, "{}", resonance.message);
+        assert!(
+            resonance
+                .message
+                .contains("resonates near excitation 720.00 Hz"),
+            "{}",
+            resonance.message
+        );
+        assert!(!resonance.locations.is_empty());
+
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[0].quantity, Quantity::ModeShape);
+        // 拘束端 (x=0) のモード振幅は0に近く、自由端 (x=48) のモード振幅は1に近い。
+        let (amps, _) = sample(&fields[0], &[[0.0, 6.0, 6.0], [48.0, 6.0, 6.0]]);
+        assert!(amps[0] < 0.1 && amps[1] > 0.9, "{amps:?}");
+    }
+
+    #[test]
+    fn stability_evaluates_mass_center_and_tipping_angle() {
+        // 底面20×20 mm、高さ40 mmの一様な直方体 (ρ = 1250 kg/m³)。
+        // 質量 = 1250·1e-6·16000 = 20.0 g、重心 = [10, 10, 20] mm、底縁までの余裕 = 10 mm、
+        // 転倒角 = atan2(10, 20) = 26.565°。
+        let mut model = bar(20.0, 20.0, 40.0, molding());
+        model.materials[0].density_kg_per_m3 = Some(1250.0);
+        model.analyses.stability.push(StabilityCase {
+            id: "empty_stand".into(),
+            parts: vec!["bar".into()],
+            down: Direction::MinusZ,
+            min_tip_angle_deg: 20.0,
+            payloads: vec![],
+            voxel_mm: Some(1.0),
+        });
+        // 外側 (x = 30 mm, z = 50 mm) に重い工具 (40 g) を載せると重心がx = 23.33 mm (> 20 mm) へ外れ、転倒 (fail) する。
+        model.analyses.stability.push(StabilityCase {
+            id: "overloaded_stand".into(),
+            parts: vec!["bar".into()],
+            down: Direction::MinusZ,
+            min_tip_angle_deg: 10.0,
+            payloads: vec![Payload {
+                id: "heavy_pliers".into(),
+                mass_g: 40.0,
+                center: [30.0, 10.0, 50.0],
+            }],
+            voxel_mm: Some(1.0),
+        });
+        let checks = evaluate(&model).unwrap();
+        let empty = find(&checks, "empty_stand/tipping");
+        assert_eq!(empty.status, Status::Pass, "{}", empty.message);
+        let angle = value(empty, "tip angle");
+        let expected = 10.0f64.atan2(20.0).to_degrees();
+        assert!(
+            (angle - expected).abs() < 0.2,
+            "expected {expected}°: {}",
+            empty.message
+        );
+        assert!(empty.message.contains("mass 20.00 g"), "{}", empty.message);
+
+        let overloaded = find(&checks, "overloaded_stand/tipping");
+        assert_eq!(overloaded.status, Status::Fail, "{}", overloaded.message);
+        assert_eq!(overloaded.locations.len(), 2);
     }
 }

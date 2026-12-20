@@ -715,6 +715,11 @@ impl Hierarchy {
         level.smooth(rhs, x, &mut scratch, SMOOTHING);
     }
 
+    /// 最細格子の行列積`A x`を`out`へ書く。
+    pub(crate) fn apply(&self, x: &[f64], out: &mut [f64]) {
+        self.levels[0].matrix.apply(x, out);
+    }
+
     /// `A x = rhs`を解く。`x`の初期値から始め、収束すれば反復回数を返す。
     pub(crate) fn solve(&self, rhs: &[f64], x: &mut [f64]) -> Option<usize> {
         let matrix = &self.levels[0].matrix;

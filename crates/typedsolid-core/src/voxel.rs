@@ -1419,6 +1419,39 @@ pub struct Manufacture {
     thickest_cells: f64,
 }
 
+/// 積層造形のサポート柱体積、閉塞サポート、造形板密着面積の集計。
+pub struct SupportScaffolding {
+    /// 未支持overhangから直下の材料上面または最下層まで垂らしたサポート柱の空cell。
+    pub scaffold: Vec<bool>,
+    /// 幅`min_access_mm`の通路を通って外部から到達できない閉塞サポート空cell。
+    pub trapped_scaffold: Vec<bool>,
+    /// 造形板に接する最下層の材料cell。
+    pub bed_contact: Vec<bool>,
+    pub scaffold_cells: usize,
+    pub trapped_scaffold_cells: usize,
+    pub bed_cells: usize,
+    pub build_layers: usize,
+}
+
+/// 部品の製造姿勢の候補と造形シミュレーション評価値。
+#[derive(Debug, Clone, Serialize)]
+pub struct OrientationCandidate {
+    pub orientation: Orientation,
+    pub feasible: bool,
+    pub unsupported_mm3: f64,
+    pub bridged_mm3: f64,
+    pub support_volume_mm3: f64,
+    pub support_ratio: f64,
+    pub trapped_support_mm3: f64,
+    pub bed_area_mm2: f64,
+    pub build_height_mm: f64,
+    pub suction_regions: usize,
+    pub snap_layer_failures: usize,
+    pub strap_layer_warnings: usize,
+    pub score: f64,
+    pub notes: Vec<String>,
+}
+
 /// 最終形状のruleが検出したcellのmaskと、messageに書く集計値。
 ///
 /// 判定と図示が同じmaskを使い、図に描いた箇所と判定の根拠を一致させる。
@@ -1867,6 +1900,142 @@ impl Grid {
             .collect()
     }
 
+    /// 未支持overhangの下方に生じるサポート柱の体積、外部から除去工具が届かない閉塞サポート、
+    /// および最下層の造形板密着面積を求める。
+    pub fn support_scaffolding(
+        &self,
+        direction: Direction,
+        unsupported: &[bool],
+        min_access_mm: Option<f64>,
+    ) -> SupportScaffolding {
+        let frame = Layered::new(direction);
+        let layers = self.size[frame.up];
+        let extent = [self.size[frame.plane[0]], self.size[frame.plane[1]]];
+        let count = self.occupied.len();
+        let mut scaffold = vec![false; count];
+        let mut trapped_scaffold = vec![false; count];
+        let mut bed_contact = vec![false; count];
+
+        let has_material = |layer: usize| {
+            (0..extent[0])
+                .any(|a| (0..extent[1]).any(|b| self.occupied[frame.cell(self, layer, a, b)]))
+        };
+        let (Some(first_layer), Some(last_layer)) = (
+            (0..layers).find(|l| has_material(*l)),
+            (0..layers).rev().find(|l| has_material(*l)),
+        ) else {
+            return SupportScaffolding {
+                scaffold,
+                trapped_scaffold,
+                bed_contact,
+                scaffold_cells: 0,
+                trapped_scaffold_cells: 0,
+                bed_cells: 0,
+                build_layers: 0,
+            };
+        };
+
+        let mut bed_cells = 0usize;
+        for a in 0..extent[0] {
+            for b in 0..extent[1] {
+                let idx = frame.cell(self, first_layer, a, b);
+                if self.occupied[idx] {
+                    bed_contact[idx] = true;
+                    bed_cells += 1;
+                }
+            }
+        }
+
+        let mut scaffold_cells = 0usize;
+        if !unsupported.is_empty() {
+            for a in 0..extent[0] {
+                for b in 0..extent[1] {
+                    let mut carrying = false;
+                    for layer in (first_layer..=last_layer).rev() {
+                        let idx = frame.cell(self, layer, a, b);
+                        if unsupported[idx] {
+                            carrying = true;
+                        } else if self.occupied[idx] {
+                            carrying = false;
+                        } else if carrying {
+                            scaffold[idx] = true;
+                            scaffold_cells += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut trapped_scaffold_cells = 0usize;
+        if scaffold_cells > 0
+            && let Some(access_mm) = min_access_mm
+        {
+            let r_cells = (access_mm + self.pitch) / 2.0 / self.pitch;
+            let reach_cells = r_cells.ceil() as usize;
+            let distance = self.distance_squared(&self.occupied);
+            let wide: Vec<bool> = self
+                .occupied
+                .iter()
+                .zip(distance.iter())
+                .map(|(solid, sq)| !*solid && *sq >= r_cells * r_cells)
+                .collect();
+            let reachable_centers = self.reachable_from_boundary(&wide);
+            let [nx, ny, nz] = self.size;
+            let mut visited = reachable_centers.clone();
+            let mut seeds = vec![[0usize; 3]; count];
+            let mut queue = std::collections::VecDeque::new();
+            for (idx, &hit) in reachable_centers.iter().enumerate() {
+                if hit {
+                    seeds[idx] = [idx % nx, (idx / nx) % ny, idx / (nx * ny)];
+                    queue.push_back(idx);
+                }
+            }
+            while let Some(idx) = queue.pop_front() {
+                let x = idx % nx;
+                let y = (idx / nx) % ny;
+                let z = idx / (nx * ny);
+                let seed = seeds[idx];
+                for (dx, dy, dz) in NEIGHBOURS {
+                    let (Some(nx_), Some(ny_), Some(nz_)) = (
+                        checked_step(x, dx, nx),
+                        checked_step(y, dy, ny),
+                        checked_step(z, dz, nz),
+                    ) else {
+                        continue;
+                    };
+                    if nx_.abs_diff(seed[0]) > reach_cells
+                        || ny_.abs_diff(seed[1]) > reach_cells
+                        || nz_.abs_diff(seed[2]) > reach_cells
+                    {
+                        continue;
+                    }
+                    let next = self.index(nx_, ny_, nz_);
+                    if !self.occupied[next] && !visited[next] {
+                        visited[next] = true;
+                        seeds[next] = seed;
+                        queue.push_back(next);
+                    }
+                }
+            }
+            for idx in 0..count {
+                if scaffold[idx] && !visited[idx] {
+                    trapped_scaffold[idx] = true;
+                    trapped_scaffold_cells += 1;
+                }
+            }
+        }
+
+        SupportScaffolding {
+            scaffold,
+            trapped_scaffold,
+            bed_contact,
+            scaffold_cells,
+            trapped_scaffold_cells,
+            bed_cells,
+            build_layers: last_layer - first_layer + 1,
+        }
+    }
+
     /// 外周の`mask`のcellから`mask`内を6-連結で辿れるcell。
     fn reachable_from_boundary(&self, mask: &[bool]) -> Vec<bool> {
         let mut reached = vec![false; mask.len()];
@@ -2281,8 +2450,278 @@ fn evaluate_grid(
             }
             Process::Fdm { .. } => {}
         }
+        let feasibility_required = policy.required.contains(&Rule::PrintFeasibility);
+        if let Some((max_ratio, min_access, min_bed)) = limits.process.print_feasibility() {
+            let scaf = plan_grid.support_scaffolding(limits.up, &made.unsupported, min_access);
+            let solid_vol = plan_grid.occupied_cells() as f64 * cell_mm3;
+            let support_vol = scaf.scaffold_cells as f64 * cell_mm3;
+            let ratio = support_vol / solid_vol.max(cell_mm3);
+            let trapped_vol = scaf.trapped_scaffold_cells as f64 * cell_mm3;
+            let bed_area = scaf.bed_cells as f64 * pitch * pitch;
+            let height_mm = scaf.build_layers as f64 * pitch;
+            let mut problems = Vec::new();
+            let mut fail_mask = vec![false; plan_grid.occupied.len()];
+            if let Some(access) = min_access
+                && scaf.trapped_scaffold_cells > 0
+            {
+                problems.push(format!(
+                    "{trapped_vol:.3} mm³ of support scaffolding is trapped behind passages narrower than {access} mm"
+                ));
+                for (dst, &src) in fail_mask.iter_mut().zip(scaf.trapped_scaffold.iter()) {
+                    *dst |= src;
+                }
+            }
+            if let Some(limit_ratio) = max_ratio
+                && ratio > limit_ratio + 1e-9
+            {
+                problems.push(format!(
+                    "support volume ratio {ratio:.3} ({support_vol:.3} / {solid_vol:.3} mm³) exceeds limit {limit_ratio:.3}"
+                ));
+                for (dst, &src) in fail_mask.iter_mut().zip(scaf.scaffold.iter()) {
+                    *dst |= src;
+                }
+            }
+            if let Some(req_bed) = min_bed
+                && bed_area < req_bed - 1e-9
+            {
+                problems.push(format!(
+                    "first-layer bed contact {bed_area:.2} mm² is below minimum {req_bed:.2} mm²"
+                ));
+                for (dst, &src) in fail_mask.iter_mut().zip(scaf.bed_contact.iter()) {
+                    *dst |= src;
+                }
+            }
+            let metrics = format!(
+                "support {support_vol:.3} mm³ (ratio {ratio:.3}), trapped {trapped_vol:.3} mm³, bed contact {bed_area:.2} mm², height {height_mm:.1} mm along {}; grid {pitch} mm",
+                limits.orientation
+            );
+            checks.push(located(
+                planned_check(
+                    Rule::PrintFeasibility,
+                    problems.is_empty(),
+                    if problems.is_empty() {
+                        metrics
+                    } else {
+                        format!("{}; {metrics}", problems.join("; "))
+                    },
+                ),
+                &fail_mask,
+                0.0,
+            ));
+        } else if feasibility_required {
+            if limits.process.layering().is_some() {
+                let mut unconfigured = planned_check(
+                    Rule::PrintFeasibility,
+                    false,
+                    format!(
+                        "not evaluated: print_feasibility is required, specify max_support_ratio, min_support_access_mm, or min_bed_area_mm2 on {} plan {}",
+                        limits.process.name(),
+                        plan.id
+                    ),
+                );
+                unconfigured.status = Status::NotEvaluated;
+                checks.push(unconfigured);
+            } else {
+                checks.push(planned_check(
+                    Rule::PrintFeasibility,
+                    true,
+                    format!(
+                        "not applicable to {}: the part is not built in layers",
+                        limits.process.name()
+                    ),
+                ));
+            }
+        }
     }
     Ok(checks)
+}
+
+/// 指定した部品の採用製造案を基準に、6軸方向 (および`include_tilts`が真なら45°傾斜姿勢) の製造姿勢を
+/// シミュレーション比較し、オーバーハング・サポート量・閉塞サポート・密着面積・層間剥離の観点で最良順に並べて返す。
+pub fn recommend_orientations(
+    model: &Model,
+    part_id: &str,
+    include_tilts: bool,
+) -> Result<Vec<OrientationCandidate>, String> {
+    model.validate()?;
+    let part = model
+        .parts
+        .iter()
+        .find(|p| p.id == part_id)
+        .ok_or_else(|| format!("unknown part {part_id}"))?;
+    let adopted = part
+        .adopted_plan()
+        .ok_or_else(|| format!("part {part_id} has no adopted manufacturing plan"))?;
+    let upper_pitch = adopted.process.min_wall_mm().max(model.policy.voxel_mm);
+    let pitch = model
+        .policy
+        .voxel_mm
+        .clamp(0.4_f64.min(upper_pitch), upper_pitch);
+    let base_grid = Grid::rasterize(part, pitch)?;
+    let base_void = base_grid.enclosed_void_mask();
+    let cell_mm3 = pitch.powi(3);
+
+    let mut orientations: Vec<Orientation> = Direction::ALL
+        .into_iter()
+        .map(Orientation::facing)
+        .collect();
+    if include_tilts && !matches!(adopted.process, Process::Milling { .. }) {
+        for up in [Direction::PlusZ, Direction::MinusZ] {
+            for turn in [0.0, 90.0, 180.0, 270.0] {
+                orientations.push(Orientation {
+                    up,
+                    turn_deg: turn,
+                    tilt_deg: 45.0,
+                });
+            }
+        }
+    }
+
+    let (cfg_ratio, cfg_access, cfg_bed) = adopted
+        .process
+        .print_feasibility()
+        .unwrap_or((None, None, None));
+    let eval_access = cfg_access.or(Some(4.0));
+
+    let mut results = Vec::with_capacity(orientations.len());
+    for orientation in orientations {
+        let mut plan = adopted.clone();
+        plan.orientation = orientation.clone();
+        let limits = Limits::of(&plan);
+        let tilted_grid = if orientation.is_tilted() {
+            let g = Grid::rasterize_in(part, pitch, &orientation.rotation())?;
+            let v = g.enclosed_void_mask();
+            Some((g, v))
+        } else {
+            None
+        };
+        let (g, void) = match &tilted_grid {
+            Some((tg, tv)) => (tg, tv.as_slice()),
+            None => (&base_grid, base_void.as_slice()),
+        };
+        let made = g.manufacture(&limits, void);
+        let scaf = g.support_scaffolding(limits.up, &made.unsupported, eval_access);
+        let solid_vol = (g.occupied_cells() as f64 * cell_mm3).max(cell_mm3);
+        let unsupported_mm3 = made.unsupported_cells as f64 * cell_mm3;
+        let bridged_mm3 = made.spanned_cells as f64 * cell_mm3;
+        let support_volume_mm3 = scaf.scaffold_cells as f64 * cell_mm3;
+        let support_ratio = support_volume_mm3 / solid_vol;
+        let trapped_support_mm3 = scaf.trapped_scaffold_cells as f64 * cell_mm3;
+        let bed_area_mm2 = scaf.bed_cells as f64 * pitch * pitch;
+        let build_height_mm = scaf.build_layers as f64 * pitch;
+
+        let build_vec = orientation.build_vector();
+        let mut snap_layer_failures = 0usize;
+        let mut strap_layer_warnings = 0usize;
+        if adopted.process.layering().is_some() {
+            for snap in model.snap_fits.iter().filter(|s| s.part == part_id) {
+                let along = snap.length_direction.vector();
+                let cos = (0..3)
+                    .map(|i| build_vec[i] * along[i])
+                    .sum::<f64>()
+                    .abs()
+                    .min(1.0);
+                if cos.acos().to_degrees() < 45.0 - 1e-9 {
+                    snap_layer_failures += 1;
+                }
+            }
+            for strap in model.strap_holes.iter().filter(|s| s.part == part_id) {
+                let pull = strap.pull_direction.vector();
+                let cos = (0..3)
+                    .map(|i| build_vec[i] * pull[i])
+                    .sum::<f64>()
+                    .abs()
+                    .min(1.0);
+                if cos.acos().to_degrees() < 45.0 - 1e-9 {
+                    strap_layer_warnings += 1;
+                }
+            }
+        }
+
+        let support_ok = match cfg_ratio {
+            Some(lim) => support_ratio <= lim + 1e-9,
+            None => unsupported_mm3 <= 1e-9,
+        };
+        let trapped_ok = trapped_support_mm3 <= 1e-9;
+        let min_bed_ref = cfg_bed.unwrap_or(4.0);
+        let bed_ok = bed_area_mm2 >= min_bed_ref - 1e-9;
+        let process_ok = made.suction_regions == 0
+            && made.trapped_regions == 0
+            && made.undercut_cells == 0
+            && made.unreachable_cells == 0;
+        let feasible = support_ok && trapped_ok && bed_ok && process_ok && snap_layer_failures == 0;
+
+        let bed_target = cfg_bed.unwrap_or(25.0).max(1.0);
+        let bed_penalty = if bed_area_mm2 < bed_target {
+            5000.0 * (1.0 - bed_area_mm2 / bed_target)
+        } else {
+            0.0
+        };
+        let score = 1e6 * (snap_layer_failures as f64)
+            + 5e5 * (made.suction_regions + made.trapped_regions) as f64
+            + 1e4 * trapped_support_mm3
+            + 500.0 * (made.undercut_cells + made.unreachable_cells) as f64 * cell_mm3
+            + 50.0 * unsupported_mm3
+            + 1000.0 * support_ratio
+            + 2000.0 * (strap_layer_warnings as f64)
+            + bed_penalty
+            + 0.2 * build_height_mm
+            - 0.01 * bed_area_mm2.min(5000.0);
+
+        let mut notes = Vec::new();
+        if unsupported_mm3 <= 1e-9 && adopted.process.layering().is_some() {
+            notes.push("support-free".into());
+        } else if support_volume_mm3 > 0.0 {
+            notes.push(format!(
+                "requires {support_volume_mm3:.1} mm³ support (ratio {support_ratio:.2})"
+            ));
+        }
+        if trapped_support_mm3 > 0.0 {
+            notes.push(format!(
+                "trapped unremovable support {trapped_support_mm3:.1} mm³"
+            ));
+        }
+        if snap_layer_failures > 0 {
+            notes.push(format!(
+                "{snap_layer_failures} snap-fit beam(s) risk interlayer delamination"
+            ));
+        }
+        if strap_layer_warnings > 0 {
+            notes.push(format!(
+                "{strap_layer_warnings} strap hole(s) pulled across layer planes"
+            ));
+        }
+        if made.suction_regions > 0 {
+            notes.push(format!("{} resin suction cup(s)", made.suction_regions));
+        }
+        if !bed_ok {
+            notes.push(format!("low bed adhesion area ({bed_area_mm2:.1} mm²)"));
+        }
+
+        results.push(OrientationCandidate {
+            orientation,
+            feasible,
+            unsupported_mm3,
+            bridged_mm3,
+            support_volume_mm3,
+            support_ratio,
+            trapped_support_mm3,
+            bed_area_mm2,
+            build_height_mm,
+            suction_regions: made.suction_regions,
+            snap_layer_failures,
+            strap_layer_warnings,
+            score,
+            notes,
+        });
+    }
+
+    results.sort_by(|a, b| {
+        b.feasible
+            .cmp(&a.feasible)
+            .then_with(|| a.score.total_cmp(&b.score))
+    });
+    Ok(results)
 }
 
 #[cfg(test)]
@@ -2315,6 +2754,9 @@ mod tests {
                 min_wall_mm: min_wall,
                 overhang_angle_deg: overhang,
                 bridge_max_mm: bridge,
+                max_support_ratio: None,
+                min_support_access_mm: None,
+                min_bed_area_mm2: None,
             },
             orientation: Orientation::facing(up),
             source: "test".into(),
@@ -2358,6 +2800,9 @@ mod tests {
             materials: vec![],
             snap_fits: vec![],
             connectors: vec![],
+            joints: vec![],
+            strap_holes: vec![],
+            tolerances: vec![],
             analyses: crate::Analyses::default(),
             policy,
         }
@@ -2993,6 +3438,9 @@ mod tests {
                 overhang_angle_deg: 45.0,
                 bridge_max_mm: 5.0,
                 min_drain_mm: min_drain,
+                max_support_ratio: None,
+                min_support_access_mm: None,
+                min_bed_area_mm2: None,
             },
             orientation: Orientation::facing(up),
             source: "test".into(),
@@ -3494,5 +3942,90 @@ mod tests {
         // 10 mmを1 mm刻みで覆うと、両端のpaddingを含めて13 cellになる。
         assert_eq!(grid_cells(&block, 1.0), Some(13 * 13 * 13));
         assert_eq!(Grid::rasterize(&block, 1.0).unwrap().size(), [13, 13, 13]);
+    }
+
+    #[test]
+    fn print_feasibility_catches_excess_and_trapped_supports_and_recommends_orientation() {
+        // 底面側 (z=0) に幅3 mmの細いノズル口と45°テーパ内壁を持ち、上面側 (z=18..20) が平坦に閉じた中空チャンバ。
+        // +Z積層 (ノズル下向き) ではz=18の平坦な天板裏 (16×16 mm) が未支持となり、内部の大量のサポート柱は
+        // 幅3 mmのノズル口 (< 5 mm) から除去不能になる。
+        // 一方 -Z積層 (平坦な天板を下にして造形) に反転すれば、45°テーパ壁が自己支持しながら3 mm開口へ収束し、
+        // 完全サポートレス (unsupported = 0, trapped = 0, bed contact = 400 mm²) となる。
+        let chamber = part(vec![
+            add("outer", box_shape([0.0, 0.0, 0.0], [20.0, 20.0, 20.0])),
+            Feature {
+                id: "upper_chamber".into(),
+                role: Role::Generic,
+                operation: Operation::Cut,
+                shape: box_shape([2.0, 6.0, 9.0], [18.0, 14.0, 18.0]),
+            },
+            Feature {
+                id: "nozzle_slot".into(),
+                role: Role::Generic,
+                operation: Operation::Cut,
+                shape: box_shape([8.5, 6.0, -1.0], [11.5, 14.0, 18.0]),
+            },
+            Feature {
+                id: "vault_left".into(),
+                role: Role::Generic,
+                operation: Operation::Cut,
+                shape: Shape::Chamfer {
+                    axis: Axis::Y,
+                    edge: [8.5, 9.0],
+                    distances: [6.5, 6.5],
+                    span: [6.0, 14.0],
+                    toward: [Direction::MinusX, Direction::MinusZ],
+                },
+            },
+            Feature {
+                id: "vault_right".into(),
+                role: Role::Generic,
+                operation: Operation::Cut,
+                shape: Shape::Chamfer {
+                    axis: Axis::Y,
+                    edge: [11.5, 9.0],
+                    distances: [6.5, 6.5],
+                    span: [6.0, 14.0],
+                    toward: [Direction::PlusX, Direction::MinusZ],
+                },
+            },
+        ]);
+        let mut setup = policy(1.2, 1.2, 0.5);
+        setup.plan.process = Process::Fdm {
+            min_wall_mm: 1.2,
+            overhang_angle_deg: 45.0,
+            bridge_max_mm: 5.0,
+            max_support_ratio: Some(0.10),
+            min_support_access_mm: Some(5.0),
+            min_bed_area_mm2: Some(100.0),
+        };
+        let model = model_with(chamber, setup);
+        let checks = evaluate(&model).unwrap();
+        let feas = checks
+            .iter()
+            .find(|c| c.rule == Rule::PrintFeasibility)
+            .unwrap();
+        assert_eq!(feas.status, Status::Fail, "{}", feas.message);
+        assert!(
+            feas.message
+                .contains("trapped behind passages narrower than 5 mm"),
+            "{}",
+            feas.message
+        );
+        assert!(
+            feas.message.contains("exceeds limit 0.100"),
+            "{}",
+            feas.message
+        );
+
+        let ranked = recommend_orientations(&model, "block", false).unwrap();
+        assert!(!ranked.is_empty());
+        assert_eq!(
+            ranked[0].orientation,
+            Orientation::facing(Direction::MinusZ)
+        );
+        assert!(ranked[0].feasible, "{:?}", ranked[0]);
+        assert_eq!(ranked[0].unsupported_mm3, 0.0);
+        assert_eq!(ranked[0].trapped_support_mm3, 0.0);
     }
 }

@@ -136,6 +136,33 @@ fn evaluate_connectors(json: &str) -> PyResult<String> {
     serde_json::to_string(&checks).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
+/// ストラップ穴の貫通径と縁破断・層間剥離の検査。
+#[pyfunction]
+fn evaluate_strap_holes(json: &str) -> PyResult<String> {
+    let model = Model::from_json(json).map_err(PyValueError::new_err)?;
+    let checks = model
+        .evaluate_strap_holes()
+        .map_err(PyValueError::new_err)?;
+    serde_json::to_string(&checks).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+/// 製造寸法公差と温度変化 (熱膨張差) の重ね合わせ検査。
+#[pyfunction]
+fn evaluate_tolerances(json: &str) -> PyResult<String> {
+    let model = Model::from_json(json).map_err(PyValueError::new_err)?;
+    let checks = model.evaluate_tolerances().map_err(PyValueError::new_err)?;
+    serde_json::to_string(&checks).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+/// 部品の製造姿勢候補を造形シミュレーションで比較・順位付けする。
+#[pyfunction]
+fn recommend_orientations(json: &str, part: &str, include_tilts: bool) -> PyResult<String> {
+    let model = Model::from_json(json).map_err(PyValueError::new_err)?;
+    let ranked = voxel::recommend_orientations(&model, part, include_tilts)
+        .map_err(PyValueError::new_err)?;
+    serde_json::to_string(&ranked).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
 fn policy_of(json: &str) -> PyResult<Policy> {
     serde_json::from_str(json).map_err(|e| PyValueError::new_err(e.to_string()))
 }
@@ -227,6 +254,9 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(refine_for_fields, module)?)?;
     module.add_function(wrap_pyfunction!(evaluate_fastener_releases, module)?)?;
     module.add_function(wrap_pyfunction!(evaluate_connectors, module)?)?;
+    module.add_function(wrap_pyfunction!(evaluate_strap_holes, module)?)?;
+    module.add_function(wrap_pyfunction!(evaluate_tolerances, module)?)?;
+    module.add_function(wrap_pyfunction!(recommend_orientations, module)?)?;
     module.add_function(wrap_pyfunction!(evaluate_stl_voxels, module)?)?;
     module.add_function(wrap_pyfunction!(voxel_sections, module)?)?;
     module.add_function(wrap_pyfunction!(stl_sections, module)?)?;

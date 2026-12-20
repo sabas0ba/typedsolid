@@ -8,7 +8,8 @@ mod octree;
 pub mod voxel;
 
 pub use analysis::{
-    Analyses, Convection, FixedTemperature, Force, HeatInput, Region, StructuralCase, ThermalCase,
+    Analyses, Convection, FixedTemperature, Force, HeatInput, ModalCase, Payload, Region,
+    StabilityCase, StructuralCase, ThermalCase,
 };
 
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// 本buildが生成するschema。読み込みは旧版からの昇格も受理する。
-pub const SCHEMA_VERSION: u32 = 14;
+pub const SCHEMA_VERSION: u32 = 15;
 
 /// 座標の絶対値上限。単位はmm。
 const COORDINATE_LIMIT_MM: f64 = 1e6;
@@ -40,6 +41,12 @@ const MAX_SNAP_FITS: usize = 1000;
 const MAX_PLANS: usize = 16;
 /// コネクタ開口の上限。
 const MAX_CONNECTORS: usize = 1000;
+/// 可動機構 (ヒンジ・スライダ) の上限。
+const MAX_JOINTS: usize = 1000;
+/// ストラップ穴の上限。
+const MAX_STRAP_HOLES: usize = 1000;
+/// 寸法公差・熱膨張隙間検証の上限。
+const MAX_TOLERANCES: usize = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -149,6 +156,17 @@ pub enum Shape {
         span: [f64; 2],
         toward: [Direction; 2],
     },
+    /// 軸平行の辺に沿う面取り (直角三角柱)。軸に垂直な平面上の辺の位置`edge`から`toward`の
+    /// 2方向へそれぞれ`distances[0]`、`distances[1]`離れた2点を結ぶ直角三角形を、軸方向の
+    /// 範囲`span`に伸ばす。addでは凹んだ内角を直線勾配で埋め、cutでは凸の辺を面取りする。
+    /// `toward`と`distances`は軸に垂直な2軸を`edge`と同じ軸順に並べる。OCCTの辺の選択は使わない。
+    Chamfer {
+        axis: Axis,
+        edge: [f64; 2],
+        distances: [f64; 2],
+        span: [f64; 2],
+        toward: [Direction; 2],
+    },
 }
 
 fn finite_coordinate(value: f64) -> Result<(), String> {
@@ -236,6 +254,42 @@ impl Shape {
                     finite_coordinate(high[axis])?;
                 }
             }
+            Self::Chamfer {
+                axis,
+                edge,
+                distances,
+                span,
+                toward,
+            } => {
+                for value in edge.iter().chain(span.iter()) {
+                    finite_coordinate(*value)?;
+                }
+                if distances
+                    .iter()
+                    .any(|d| !d.is_finite() || *d < MINIMUM_EXTENT_MM)
+                {
+                    return Err(format!(
+                        "chamfer distances must be finite and at least {MINIMUM_EXTENT_MM} mm"
+                    ));
+                }
+                if span[1] - span[0] < MINIMUM_EXTENT_MM {
+                    return Err(format!(
+                        "chamfer span must be at least {MINIMUM_EXTENT_MM} mm"
+                    ));
+                }
+                let plane = axis.plane();
+                if (0..2).any(|k| toward[k].axis().index() != plane[k]) {
+                    return Err(
+                        "chamfer toward must list the two directions perpendicular to the axis in the order of edge"
+                            .into(),
+                    );
+                }
+                let (low, high) = self.aabb();
+                for axis in 0..3 {
+                    finite_coordinate(low[axis])?;
+                    finite_coordinate(high[axis])?;
+                }
+            }
         }
         Ok(())
     }
@@ -283,12 +337,35 @@ impl Shape {
                 }
                 (low, high)
             }
+            Self::Chamfer {
+                axis,
+                edge,
+                distances,
+                span,
+                toward,
+            } => {
+                let mut low = [0.0; 3];
+                let mut high = [0.0; 3];
+                low[axis.index()] = span[0];
+                high[axis.index()] = span[1];
+                for (slot, index) in axis.plane().into_iter().enumerate() {
+                    let far = edge[slot]
+                        + if toward[slot].is_positive() {
+                            distances[slot]
+                        } else {
+                            -distances[slot]
+                        };
+                    low[index] = edge[slot].min(far);
+                    high[index] = edge[slot].max(far);
+                }
+                (low, high)
+            }
         }
     }
 
     /// 最小feature寸法ルールが測る値。cylinderは直径と高さの小さい方とする。filletは
-    /// 半径と長さの小さい方とする。filletの先端は厚さが0に近づくが、他のfeatureと一体に
-    /// なる部分であり、その薄さは最終形状の肉厚の検査が見る。
+    /// 半径と長さの小さい方、chamferは2方向の面取り幅と長さの最小値とする。先端は厚さが0に
+    /// 近づくが、他のfeatureと一体になる部分であり、その薄さは最終形状の肉厚の検査が見る。
     pub fn minimum_dimension(&self) -> f64 {
         match self {
             Self::Box { min, max } => (0..3)
@@ -296,6 +373,9 @@ impl Shape {
                 .fold(f64::INFINITY, f64::min),
             Self::Cylinder { radius, span, .. } => (radius * 2.0).min(span[1] - span[0]),
             Self::Fillet { radius, span, .. } => radius.min(span[1] - span[0]),
+            Self::Chamfer {
+                distances, span, ..
+            } => distances[0].min(distances[1]).min(span[1] - span[0]),
         }
     }
 
@@ -349,6 +429,32 @@ impl Shape {
                 let du = radius - depth[0];
                 let dv = radius - depth[1];
                 du * du + dv * dv >= radius * radius
+            }
+            Self::Chamfer {
+                axis,
+                edge,
+                distances,
+                span,
+                toward,
+            } => {
+                let along = point[axis.index()];
+                if along < span[0] || along > span[1] {
+                    return false;
+                }
+                let plane = axis.plane();
+                let depth: [f64; 2] = std::array::from_fn(|k| {
+                    let offset = point[plane[k]] - edge[k];
+                    if toward[k].is_positive() {
+                        offset
+                    } else {
+                        -offset
+                    }
+                });
+                if depth[0] < 0.0 || depth[1] < 0.0 {
+                    return false;
+                }
+                depth[0] * distances[1] + depth[1] * distances[0]
+                    <= distances[0] * distances[1] * (1.0 + 1e-12)
             }
         }
     }
@@ -626,7 +732,7 @@ impl Sweep {
         step_ids: &BTreeSet<&String>,
     ) -> Result<(), String> {
         match (&self.shape, &self.keepout) {
-            (Some(Shape::Fillet { .. }), None) => {
+            (Some(Shape::Fillet { .. } | Shape::Chamfer { .. }), None) => {
                 return Err(format!(
                     "sweep {}: shape must be a box or a cylinder",
                     self.id
@@ -825,6 +931,12 @@ pub struct Material {
     /// 熱伝導率。熱の解析では必須。単位はW/(m·K)。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thermal_conductivity_w_per_mk: Option<f64>,
+    /// 密度。自重・加速度荷重、固有振動数、重心・転倒安定性の解析では必須。単位はkg/m³。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density_kg_per_m3: Option<f64>,
+    /// 線膨張係数。熱膨張・熱応力の連成解析では必須。単位は1/K (1/°C)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_expansion_per_k: Option<f64>,
 }
 
 /// 等方性の弾性定数。
@@ -881,6 +993,7 @@ impl Material {
                 "thermal_conductivity_w_per_mk",
                 self.thermal_conductivity_w_per_mk,
             ),
+            ("density_kg_per_m3", self.density_kg_per_m3),
         ] {
             if let Some(value) = value
                 && (!value.is_finite() || value <= 0.0 || value > 1e6)
@@ -890,6 +1003,14 @@ impl Material {
                     self.id
                 ));
             }
+        }
+        if let Some(alpha) = self.thermal_expansion_per_k
+            && (!alpha.is_finite() || alpha <= 0.0 || alpha > 0.1)
+        {
+            return Err(format!(
+                "material {}: thermal_expansion_per_k must be in (0, 0.1]",
+                self.id
+            ));
         }
         Ok(())
     }
@@ -907,6 +1028,15 @@ pub enum Process {
         overhang_angle_deg: f64,
         /// 両端が支持された未支持区間の許容長。単位はmm。
         bridge_max_mm: f64,
+        /// サポート材の推定体積の、部品体積に対する許容上限比。省略すると上限を課さない。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_support_ratio: Option<f64>,
+        /// サポート材を除去するために外部から到達すべき通路の最小幅。省略すると到達性を課さない。単位はmm。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_support_access_mm: Option<f64>,
+        /// 造形板に接する最下層に要求する最小密着面積。省略すると下限を課さない。単位はmm²。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_bed_area_mm2: Option<f64>,
     },
     /// 光造形 (SLA/MSLA)。層は造形板から積層方向へ積み、各層は槽の底で硬化する。
     Resin {
@@ -915,6 +1045,12 @@ pub enum Process {
         bridge_max_mm: f64,
         /// 未硬化樹脂を排出する通路に要求する最小幅。単位はmm。
         min_drain_mm: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_support_ratio: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_support_access_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_bed_area_mm2: Option<f64>,
     },
     /// 3軸の切削。工具は平端の円柱とし、製造案の`orientation.up`の側から`-up`へ下ろす。
     Milling {
@@ -976,6 +1112,35 @@ impl Process {
         }
     }
 
+    /// 積層造形の実現性制約 `(max_support_ratio, min_support_access_mm, min_bed_area_mm2)`。
+    /// いずれも指定されていない場合、または積層造形以外ではNone。
+    pub fn print_feasibility(&self) -> Option<(Option<f64>, Option<f64>, Option<f64>)> {
+        match self {
+            Self::Fdm {
+                max_support_ratio,
+                min_support_access_mm,
+                min_bed_area_mm2,
+                ..
+            }
+            | Self::Resin {
+                max_support_ratio,
+                min_support_access_mm,
+                min_bed_area_mm2,
+                ..
+            } if max_support_ratio.is_some()
+                || min_support_access_mm.is_some()
+                || min_bed_area_mm2.is_some() =>
+            {
+                Some((
+                    *max_support_ratio,
+                    *min_support_access_mm,
+                    *min_bed_area_mm2,
+                ))
+            }
+            _ => None,
+        }
+    }
+
     /// 製造法の名前。checkのmessageに使う。
     pub fn name(&self) -> &'static str {
         match self {
@@ -1017,6 +1182,29 @@ impl Process {
             if !bridge.is_finite() || !(0.0..=1000.0).contains(&bridge) {
                 return Err(format!(
                     "{owner}: bridge_max_mm must be finite and in [0, 1000]"
+                ));
+            }
+        }
+        if let Some((max_ratio, min_access, min_bed)) = self.print_feasibility() {
+            if let Some(ratio) = max_ratio
+                && (!ratio.is_finite() || !(0.0..=10.0).contains(&ratio))
+            {
+                return Err(format!(
+                    "{owner}: max_support_ratio must be finite and in [0, 10]"
+                ));
+            }
+            if let Some(access) = min_access
+                && (!access.is_finite() || !(0.01..=1000.0).contains(&access))
+            {
+                return Err(format!(
+                    "{owner}: min_support_access_mm must be finite and in [0.01, 1000]"
+                ));
+            }
+            if let Some(bed) = min_bed
+                && (!bed.is_finite() || bed <= 0.0 || bed > 1e8)
+            {
+                return Err(format!(
+                    "{owner}: min_bed_area_mm2 must be finite and in (0, 1e8]"
                 ));
             }
         }
@@ -1240,7 +1428,7 @@ fn box_bounds(part: &Part, feature_id: &str) -> Option<([f64; 3], [f64; 3])> {
         .find(|f| f.id == feature_id && f.operation == Operation::Add)
         .and_then(|f| match f.shape {
             Shape::Box { min, max } => Some((min, max)),
-            Shape::Cylinder { .. } | Shape::Fillet { .. } => None,
+            Shape::Cylinder { .. } | Shape::Fillet { .. } | Shape::Chamfer { .. } => None,
         })
 }
 
@@ -1453,6 +1641,366 @@ impl Connector {
     }
 }
 
+/// 可動関節の種別。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum JointKind {
+    /// 軸平行のヒンジ軸周りの回転関節 (蓋、レバー、フラップ、ラッチなど)。
+    Revolute {
+        axis: Axis,
+        /// `axis`に垂直な平面 (`Axis::plane`の順) での回転中心座標。単位はmm。
+        pivot: [f64; 2],
+        /// 組立姿勢 (0°) からの回転角範囲 `[min_deg, max_deg]`。0°を含む。単位は度。
+        range_deg: [f64; 2],
+        /// ヒンジ軸受 (ピンとナックル) が噛み合う外径の半径。指定すると両部品の軸受係合を確かめ、
+        /// 動作隙間`clearance_mm`の測定から軸受接触域を除く。単位はmm。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        contact_radius_mm: Option<f64>,
+    },
+    /// 軸平行の並進スライダ関節 (スライド蓋、ボタン、ドロワーなど)。
+    Prismatic {
+        direction: Direction,
+        /// 組立姿勢 (0 mm) からの移動量範囲 `[min_mm, max_mm]`。0 mmを含む。単位はmm。
+        range_mm: [f64; 2],
+    },
+}
+
+/// 部品間の物理的な可動関節。全可動域にわたる干渉・噛み込みと動作隙間を検査する。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Joint {
+    pub id: String,
+    /// 可動する部品のid。
+    pub part: String,
+    /// 基準 (固定側) となる相手部品のid。
+    pub base: String,
+    pub kind: JointKind,
+    /// 可動域全体で他部品および固定keepoutとの間に保つ最小動作隙間 (軸受接触域を除く)。単位はmm。
+    #[serde(default)]
+    pub clearance_mm: f64,
+}
+
+impl Joint {
+    fn validate(&self, part_ids: &BTreeSet<&String>) -> Result<(), String> {
+        let owner = format!("joint {}", self.id);
+        if !part_ids.contains(&self.part) {
+            return Err(format!("{owner} refers to unknown part {}", self.part));
+        }
+        if !part_ids.contains(&self.base) {
+            return Err(format!("{owner} refers to unknown base part {}", self.base));
+        }
+        if self.part == self.base {
+            return Err(format!("{owner}: part and base must be distinct"));
+        }
+        if !self.clearance_mm.is_finite()
+            || !(0.0..=MAX_FIT_CLEARANCE_MM).contains(&self.clearance_mm)
+        {
+            return Err(format!(
+                "{owner}: clearance_mm must be finite and in [0, {MAX_FIT_CLEARANCE_MM}]"
+            ));
+        }
+        match &self.kind {
+            JointKind::Revolute {
+                pivot,
+                range_deg,
+                contact_radius_mm,
+                ..
+            } => {
+                for value in pivot {
+                    finite_coordinate(*value).map_err(|e| format!("{owner}: {e}"))?;
+                }
+                if range_deg.iter().any(|d| !d.is_finite())
+                    || range_deg[0] < -360.0
+                    || range_deg[1] > 360.0
+                    || range_deg[0] >= range_deg[1]
+                    || !(range_deg[0] <= 0.0 && 0.0 <= range_deg[1])
+                {
+                    return Err(format!(
+                        "{owner}: range_deg must satisfy -360 <= min_deg < max_deg <= 360 and include 0°"
+                    ));
+                }
+                if let Some(r) = contact_radius_mm {
+                    positive_length(*r, "contact_radius_mm", &owner)?;
+                }
+            }
+            JointKind::Prismatic { range_mm, .. } => {
+                for value in range_mm {
+                    finite_coordinate(*value).map_err(|e| format!("{owner}: {e}"))?;
+                }
+                if range_mm[0] >= range_mm[1] || !(range_mm[0] <= 0.0 && 0.0 <= range_mm[1]) {
+                    return Err(format!(
+                        "{owner}: range_mm must satisfy min_mm < max_mm and include 0 mm"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// ストラップ穴・ランヤードラグ。紐の貫通径、引張荷重に対する縁のせん断・曲げ・純引張破断、
+/// および積層方向の層間剥離を検査する。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrapHole {
+    pub id: String,
+    pub part: String,
+    /// 紐を通す穴の中心軸。
+    pub axis: Axis,
+    /// `axis`に垂直な平面 (`Axis::plane`の順) での穴の中心座標。単位はmm。
+    pub center: [f64; 2],
+    /// 紐を通す穴の最小要求内径。単位はmm。
+    pub bore_mm: f64,
+    /// `axis`方向の穴の貫通範囲 `[low, high]`。単位はmm。
+    pub span: [f64; 2],
+    /// ストラップが引かれる向き (`axis`に垂直)。
+    pub pull_direction: Direction,
+    /// ストラップに掛かる引張荷重。単位はN。
+    pub pull_newtons: f64,
+    /// 許容応力に対する安全率。
+    pub safety_factor: f64,
+}
+
+impl StrapHole {
+    fn validate(
+        &self,
+        parts: &BTreeMap<&String, &Part>,
+        materials: &BTreeMap<&String, &Material>,
+    ) -> Result<(), String> {
+        let owner = format!("strap hole {}", self.id);
+        let part = parts
+            .get(&self.part)
+            .ok_or_else(|| format!("{owner} refers to unknown part {}", self.part))?;
+        for value in self.center.iter().chain(self.span.iter()) {
+            finite_coordinate(*value).map_err(|e| format!("{owner}: {e}"))?;
+        }
+        if !self.bore_mm.is_finite() || !(0.5..=1000.0).contains(&self.bore_mm) {
+            return Err(format!(
+                "{owner}: bore_mm must be finite and in [0.5, 1000]"
+            ));
+        }
+        if self.span[1] - self.span[0] < MINIMUM_EXTENT_MM {
+            return Err(format!(
+                "{owner}: span must be at least {MINIMUM_EXTENT_MM} mm"
+            ));
+        }
+        if self.pull_direction.axis() == self.axis {
+            return Err(format!(
+                "{owner}: pull_direction must be perpendicular to hole axis"
+            ));
+        }
+        if !self.pull_newtons.is_finite() || self.pull_newtons <= 0.0 || self.pull_newtons > 1e6 {
+            return Err(format!(
+                "{owner}: pull_newtons must be finite and in (0, 1e6]"
+            ));
+        }
+        if !self.safety_factor.is_finite() || !(1.0..=100.0).contains(&self.safety_factor) {
+            return Err(format!(
+                "{owner}: safety_factor must be finite and in [1, 100]"
+            ));
+        }
+        let material = part
+            .material_id()
+            .and_then(|id| materials.get(id))
+            .ok_or_else(|| format!("{owner}: part {} has no material", part.id))?;
+        if material.allowable_stress_mpa.is_none() {
+            return Err(format!(
+                "{owner}: material {} needs allowable_stress_mpa",
+                material.id
+            ));
+        }
+        if part
+            .manufacturing
+            .iter()
+            .any(|plan| plan.process.layering().is_some())
+            && material.interlayer_allowable_stress_mpa.is_none()
+        {
+            return Err(format!(
+                "{owner}: material {} needs interlayer_allowable_stress_mpa for layered plans",
+                material.id
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn default_part_is_outer() -> bool {
+    true
+}
+
+/// 製造寸法公差と温度変化 (発熱・低温) を重ね合わせた隙間・はめ合いの検証。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToleranceFit {
+    pub id: String,
+    /// 検査対象の部品id。
+    pub part: String,
+    /// 相手部品のid。省略すると外部部品 (モータのボス、シャフト、軸受など) との嵌合とする。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mate: Option<String>,
+    /// `part`が外側 (穴・受け側) か。省略すると`true`。`false`なら`part`が内側 (軸・ボス側)。
+    #[serde(default = "default_part_is_outer")]
+    pub part_is_outer: bool,
+    /// 熱膨張が作用する公称嵌合寸法 (穴径・幅など)。単位はmm。
+    pub nominal_dimension_mm: f64,
+    /// 基準温度での公称隙間 (外側寸法 - 内側寸法)。単位はmm。
+    pub nominal_gap_mm: f64,
+    /// `part`の製造寸法公差 (±mm、0以上の値)。
+    pub part_tolerance_mm: f64,
+    /// 相手部品の製造寸法公差 (±mm、0以上の値)。
+    pub mate_tolerance_mm: f64,
+    /// 最悪条件 (Worst-Case) で要求する最小隙間 (干渉・焼き付き防止の下限)。単位はmm。
+    pub min_gap_mm: f64,
+    /// 最悪条件で許容する最大隙間 (ガタ・芯ずれ防止の上限)。省略すると上限を課さない。単位はmm。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gap_mm: Option<f64>,
+    /// 公称隙間を定義した基準温度。熱連成を行う場合は必須。単位は°C。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_temperature_c: Option<f64>,
+    /// 運転時の温度 (直接指定)。`thermal_case`と排他。単位は°C。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operating_temperature_c: Option<f64>,
+    /// 運転時の温度を定常熱伝導FEMから導く`analyses.thermal`のケースid。`operating_temperature_c`と排他。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_case: Option<String>,
+    /// `mate`を省略した外部部品の線膨張係数 (例: アルミ 23e-6 /K、鋼 12e-6 /K)。単位は1/K。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mate_thermal_expansion_per_k: Option<f64>,
+    /// 公差値と線膨張係数の根拠・出典。
+    pub source: String,
+}
+
+impl ToleranceFit {
+    fn validate(
+        &self,
+        parts: &BTreeMap<&String, &Part>,
+        materials: &BTreeMap<&String, &Material>,
+        thermal_cases: &[ThermalCase],
+    ) -> Result<(), String> {
+        let owner = format!("tolerance {}", self.id);
+        let part = parts
+            .get(&self.part)
+            .ok_or_else(|| format!("{owner} refers to unknown part {}", self.part))?;
+        let mate_part = match &self.mate {
+            Some(mate_id) => {
+                if mate_id == &self.part {
+                    return Err(format!("{owner}: part and mate must be distinct"));
+                }
+                if self.mate_thermal_expansion_per_k.is_some() {
+                    return Err(format!(
+                        "{owner}: mate_thermal_expansion_per_k is only for external mates without mate part id"
+                    ));
+                }
+                Some(
+                    *parts
+                        .get(mate_id)
+                        .ok_or_else(|| format!("{owner} refers to unknown mate part {mate_id}"))?,
+                )
+            }
+            None => None,
+        };
+        positive_length(self.nominal_dimension_mm, "nominal_dimension_mm", &owner)?;
+        for (name, val) in [
+            ("nominal_gap_mm", self.nominal_gap_mm),
+            ("min_gap_mm", self.min_gap_mm),
+        ] {
+            if !val.is_finite() || val.abs() > 1000.0 {
+                return Err(format!(
+                    "{owner}: {name} must be finite and within ±1000 mm"
+                ));
+            }
+        }
+        for (name, val) in [
+            ("part_tolerance_mm", self.part_tolerance_mm),
+            ("mate_tolerance_mm", self.mate_tolerance_mm),
+        ] {
+            if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+                return Err(format!("{owner}: {name} must be finite and in [0, 100]"));
+            }
+        }
+        if let Some(max_gap) = self.max_gap_mm
+            && (!max_gap.is_finite() || max_gap.abs() > 1000.0 || max_gap < self.min_gap_mm)
+        {
+            return Err(format!(
+                "{owner}: max_gap_mm must be finite, within ±1000 mm, and >= min_gap_mm"
+            ));
+        }
+        if self.operating_temperature_c.is_some() && self.thermal_case.is_some() {
+            return Err(format!(
+                "{owner}: specify at most one of operating_temperature_c and thermal_case"
+            ));
+        }
+        let has_thermal = self.operating_temperature_c.is_some() || self.thermal_case.is_some();
+        if has_thermal != self.reference_temperature_c.is_some() {
+            return Err(format!(
+                "{owner}: reference_temperature_c must be given iff operating_temperature_c or thermal_case is given"
+            ));
+        }
+        let valid_temp = |t: f64| t.is_finite() && (-273.15..=2000.0).contains(&t);
+        if let Some(t_ref) = self.reference_temperature_c
+            && !valid_temp(t_ref)
+        {
+            return Err(format!(
+                "{owner}: reference_temperature_c must be in [-273.15, 2000]"
+            ));
+        }
+        if let Some(t_op) = self.operating_temperature_c
+            && !valid_temp(t_op)
+        {
+            return Err(format!(
+                "{owner}: operating_temperature_c must be in [-273.15, 2000]"
+            ));
+        }
+        if let Some(alpha) = self.mate_thermal_expansion_per_k
+            && (!alpha.is_finite() || !(0.0..=0.1).contains(&alpha))
+        {
+            return Err(format!(
+                "{owner}: mate_thermal_expansion_per_k must be finite and in [0, 0.1]"
+            ));
+        }
+        if has_thermal {
+            let part_cte = part
+                .material_id()
+                .and_then(|id| materials.get(id))
+                .and_then(|m| m.thermal_expansion_per_k);
+            if part_cte.is_none() {
+                return Err(format!(
+                    "{owner}: part {} needs a material with thermal_expansion_per_k",
+                    part.id
+                ));
+            }
+            if let Some(mp) = mate_part {
+                let mate_cte = mp
+                    .material_id()
+                    .and_then(|id| materials.get(id))
+                    .and_then(|m| m.thermal_expansion_per_k);
+                if mate_cte.is_none() {
+                    return Err(format!(
+                        "{owner}: mate part {} needs a material with thermal_expansion_per_k",
+                        mp.id
+                    ));
+                }
+            } else if self.mate_thermal_expansion_per_k.is_none() {
+                return Err(format!(
+                    "{owner}: external mate requires mate_thermal_expansion_per_k when thermally coupled"
+                ));
+            }
+            if let Some(tc_id) = &self.thermal_case
+                && !thermal_cases.iter().any(|tc| &tc.id == tc_id)
+            {
+                return Err(format!("{owner}: unknown thermal_case {tc_id}"));
+            }
+        }
+        let src = self.source.trim();
+        if src.is_empty() || src.chars().count() > MAX_SOURCE_REFERENCE {
+            return Err(format!(
+                "{owner}: source must have 1..{MAX_SOURCE_REFERENCE} characters"
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum Units {
     #[serde(rename = "mm")]
@@ -1504,10 +2052,22 @@ pub enum Rule {
     MoldDraft,
     Strength,
     Thermal,
+    /// 拘束した部品の最低次の固有振動数が下限以上であり、加振周波数帯と共振しないこと。
+    Modal,
+    /// 部品群と収納物を合わせた重心投影が接地凸包の内にあり、静的転倒角が下限以上であること。
+    Stability,
+    /// 積層造形: サポート材体積比が上限以下、除去困難な閉塞サポートが無く、造形板密着面積が下限以上であること。
+    PrintFeasibility,
+    /// 回転・並進の可動関節が全可動域にわたり干渉・噛み込みせず、所定の動作隙間と軸受係合を保つこと。
+    MechanismMotion,
+    /// ストラップ穴が所要径で貫通し、引張荷重に対して縁破断・層間剥離を起こさないこと。
+    StrapStrength,
+    /// 製造寸法公差と温度変化による熱膨張差を重ね合わせた最悪隙間が許容範囲に収まること。
+    DimensionalTolerance,
 }
 
 impl Rule {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 33] = [
         Self::FeatureThickness,
         Self::ValidSolid,
         Self::SingleSolid,
@@ -1535,6 +2095,12 @@ impl Rule {
         Self::MoldDraft,
         Self::Strength,
         Self::Thermal,
+        Self::Modal,
+        Self::Stability,
+        Self::PrintFeasibility,
+        Self::MechanismMotion,
+        Self::StrapStrength,
+        Self::DimensionalTolerance,
     ];
 
     /// voxel化した最終形状から判定するrule。
@@ -1627,7 +2193,13 @@ pub struct Model {
     pub snap_fits: Vec<SnapFit>,
     #[serde(default)]
     pub connectors: Vec<Connector>,
-    /// 強度と熱の解析ケース。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joints: Vec<Joint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strap_holes: Vec<StrapHole>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tolerances: Vec<ToleranceFit>,
+    /// 強度、熱、固有振動数、転倒安定性の解析ケース。
     #[serde(default, skip_serializing_if = "Analyses::is_empty")]
     pub analyses: Analyses,
     pub policy: Policy,
@@ -1921,11 +2493,112 @@ fn upgrade_v12(value: &mut Value) -> Result<(), String> {
 /// v13の入力に`kind`が`fillet`の形状が現れた場合は拒否する。
 fn upgrade_v13(value: &mut Value) -> Result<(), String> {
     let root = value.as_object_mut().ok_or("model must be a JSON object")?;
-    let is_fillet = |shape: Option<&Value>| {
+    if has_shape_kind(root, "fillet") {
+        return Err("schema_version 13 does not define the fillet shape".into());
+    }
+    root.insert("schema_version".into(), json!(14));
+    Ok(())
+}
+
+/// schema v14のJSONをv15へ変換する。v14はchamferの形状、密度・線膨張係数、体積力・熱連成、
+/// 固有振動数・転倒安定性、造形実現性・可動関節・ストラップ穴・寸法公差を持たないため、そのまま受理し、
+/// v14の入力にこれらが現れた場合は拒否する。
+fn upgrade_v14(value: &mut Value) -> Result<(), String> {
+    let root = value.as_object_mut().ok_or("model must be a JSON object")?;
+    if has_shape_kind(root, "chamfer") {
+        return Err("schema_version 14 does not define the chamfer shape".into());
+    }
+    for key in ["joints", "strap_holes", "tolerances"] {
+        if root.contains_key(key) {
+            return Err(format!("schema_version 14 does not define {key}"));
+        }
+    }
+    const PROCESS_KEYS: [&str; 3] = [
+        "max_support_ratio",
+        "min_support_access_mm",
+        "min_bed_area_mm2",
+    ];
+    for plan in root
+        .get("parts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part.get("manufacturing").and_then(Value::as_array))
+        .flatten()
+    {
+        if let Some(process) = plan.get("process")
+            && let Some(key) = PROCESS_KEYS.iter().find(|k| process.get(**k).is_some())
+        {
+            return Err(format!("schema_version 14 does not define process {key}"));
+        }
+    }
+    const MATERIAL_KEYS: [&str; 2] = ["density_kg_per_m3", "thermal_expansion_per_k"];
+    for material in root
+        .get("materials")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(key) = MATERIAL_KEYS
+            .iter()
+            .find(|key| material.get(**key).is_some())
+        {
+            return Err(format!("schema_version 14 does not define material {key}"));
+        }
+    }
+    if let Some(analyses) = root.get("analyses").and_then(Value::as_object) {
+        for key in ["modal", "stability"] {
+            if analyses.contains_key(key) {
+                return Err(format!("schema_version 14 does not define analyses.{key}"));
+            }
+        }
+        const STRUCTURAL_KEYS: [&str; 3] = [
+            "acceleration_m_per_s2",
+            "thermal_case",
+            "reference_temperature_c",
+        ];
+        for case in analyses
+            .get("structural")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(key) = STRUCTURAL_KEYS.iter().find(|key| case.get(**key).is_some()) {
+                return Err(format!(
+                    "schema_version 14 does not define structural {key}"
+                ));
+            }
+        }
+    }
+    if let Some(required) = root
+        .get("policy")
+        .and_then(|p| p.get("required"))
+        .and_then(Value::as_array)
+    {
+        for rule in required.iter().filter_map(Value::as_str) {
+            if matches!(
+                rule,
+                "modal"
+                    | "stability"
+                    | "print_feasibility"
+                    | "mechanism_motion"
+                    | "strap_strength"
+                    | "dimensional_tolerance"
+            ) {
+                return Err(format!("schema_version 14 does not define rule {rule}"));
+            }
+        }
+    }
+    root.insert("schema_version".into(), json!(SCHEMA_VERSION));
+    Ok(())
+}
+
+fn has_shape_kind(root: &serde_json::Map<String, Value>, expected: &str) -> bool {
+    let matches_kind = |shape: Option<&Value>| {
         shape
             .and_then(|shape| shape.get("kind"))
             .and_then(Value::as_str)
-            == Some("fillet")
+            == Some(expected)
     };
     let features = root
         .get("parts")
@@ -1938,14 +2611,9 @@ fn upgrade_v13(value: &mut Value) -> Result<(), String> {
         .into_iter()
         .filter_map(|key| root.get(key).and_then(Value::as_array))
         .flatten();
-    if features
+    features
         .chain(others)
-        .any(|item| is_fillet(item.get("shape")))
-    {
-        return Err("schema_version 13 does not define the fillet shape".into());
-    }
-    root.insert("schema_version".into(), json!(SCHEMA_VERSION));
-    Ok(())
+        .any(|item| matches_kind(item.get("shape")))
 }
 
 /// 1版分の昇格。
@@ -1992,6 +2660,7 @@ impl Model {
             upgrade_v11,
             upgrade_v12,
             upgrade_v13,
+            upgrade_v14,
         ];
         match value.get("schema_version").and_then(Value::as_u64) {
             Some(version) if (1..=u64::from(SCHEMA_VERSION)).contains(&version) => {
@@ -2196,7 +2865,39 @@ impl Model {
             }
             connector.validate(&parts, &self.sweeps)?;
         }
+        if self.joints.len() > MAX_JOINTS {
+            return Err(format!("at most {MAX_JOINTS} joints are supported"));
+        }
+        let mut joint_ids = BTreeSet::new();
+        for joint in &self.joints {
+            if !identifier(&joint.id) || !joint_ids.insert(&joint.id) {
+                return Err(format!("invalid or duplicate joint id: {}", joint.id));
+            }
+            joint.validate(&part_ids)?;
+        }
+        if self.strap_holes.len() > MAX_STRAP_HOLES {
+            return Err(format!(
+                "at most {MAX_STRAP_HOLES} strap holes are supported"
+            ));
+        }
+        let mut strap_ids = BTreeSet::new();
+        for strap in &self.strap_holes {
+            if !identifier(&strap.id) || !strap_ids.insert(&strap.id) {
+                return Err(format!("invalid or duplicate strap hole id: {}", strap.id));
+            }
+            strap.validate(&parts, &materials)?;
+        }
         self.analyses.validate(self)?;
+        if self.tolerances.len() > MAX_TOLERANCES {
+            return Err(format!("at most {MAX_TOLERANCES} tolerances are supported"));
+        }
+        let mut tolerance_ids = BTreeSet::new();
+        for tol in &self.tolerances {
+            if !identifier(&tol.id) || !tolerance_ids.insert(&tol.id) {
+                return Err(format!("invalid or duplicate tolerance id: {}", tol.id));
+            }
+            tol.validate(&parts, &materials, &self.analyses.thermal)?;
+        }
         Ok(())
     }
 
@@ -2609,6 +3310,366 @@ impl Model {
         }
         Ok(checks)
     }
+
+    /// ストラップ穴の紐貫通径と、引張荷重に対する縁破断 (せん断引き抜き・ブリッジ曲げ・両脇純引張) および
+    /// 積層方向の層間剥離を検査する。
+    pub fn evaluate_strap_holes(&self) -> Result<Vec<Check>, String> {
+        self.validate()?;
+        let mut checks = Vec::new();
+        for strap in &self.strap_holes {
+            let part = self
+                .parts
+                .iter()
+                .find(|p| p.id == strap.part)
+                .ok_or("validated strap hole lost its part")?;
+            let pitch = self.policy.voxel_mm.clamp(0.05, 0.2);
+            let along = strap.axis.index();
+            let [p0, _] = strap.axis.plane();
+            let pull_axis = strap.pull_direction.axis().index();
+            let pull_sign = if strap.pull_direction.is_positive() {
+                1.0
+            } else {
+                -1.0
+            };
+            let trans_axis = 3 - along - pull_axis;
+            let (c_pull, c_trans) = if p0 == pull_axis {
+                (strap.center[0], strap.center[1])
+            } else {
+                (strap.center[1], strap.center[0])
+            };
+            let make_pt = |z_along: f64, u_pull: f64, v_trans: f64| -> [f64; 3] {
+                let mut pt = [0.0; 3];
+                pt[along] = z_along;
+                pt[pull_axis] = u_pull;
+                pt[trans_axis] = v_trans;
+                pt
+            };
+
+            // 1. <id>/passage: 穴の円柱内部に材料が残っていないか。
+            let bore_r = strap.bore_mm / 2.0;
+            let probe_r = (bore_r - 0.5 * pitch).max(0.05);
+            let n_z = (((strap.span[1] - strap.span[0]) / pitch).ceil() as usize).max(1);
+            let dz = (strap.span[1] - strap.span[0]) / n_z as f64;
+            let n_xy = ((2.0 * probe_r / pitch).ceil() as usize).max(2);
+            let mut blocked_cells = 0usize;
+            let mut blk_low = [f64::INFINITY; 3];
+            let mut blk_high = [f64::NEG_INFINITY; 3];
+            for iz in 0..n_z {
+                let z = strap.span[0] + (iz as f64 + 0.5) * dz;
+                for iu in 0..=n_xy {
+                    let du = -probe_r + 2.0 * probe_r * (iu as f64 / n_xy as f64);
+                    for iv in 0..=n_xy {
+                        let dv = -probe_r + 2.0 * probe_r * (iv as f64 / n_xy as f64);
+                        if du * du + dv * dv <= probe_r * probe_r + 1e-12 {
+                            let pt = make_pt(z, c_pull + du, c_trans + dv);
+                            if analysis::part_contains(part, pt) {
+                                blocked_cells += 1;
+                                for a in 0..3 {
+                                    blk_low[a] = blk_low[a].min(pt[a] - 0.5 * pitch);
+                                    blk_high[a] = blk_high[a].max(pt[a] + 0.5 * pitch);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            checks.push(Check {
+                plan: None,
+                adopted: true,
+                locations: if blocked_cells == 0 {
+                    Vec::new()
+                } else {
+                    vec![Location {
+                        min: blk_low,
+                        max: blk_high,
+                    }]
+                },
+                rule: Rule::StrapStrength,
+                status: if blocked_cells == 0 {
+                    Status::Pass
+                } else {
+                    Status::Fail
+                },
+                target: format!("{}/passage", strap.id),
+                message: if blocked_cells == 0 {
+                    format!(
+                        "strap bore Ø{:.2} mm is clear across [{:.2}, {:.2}] mm",
+                        strap.bore_mm, strap.span[0], strap.span[1]
+                    )
+                } else {
+                    format!(
+                        "strap bore Ø{:.2} mm is obstructed ({blocked_cells} sample point(s) blocked across [{:.2}, {:.2}] mm); 1 location(s)",
+                        strap.bore_mm, strap.span[0], strap.span[1]
+                    )
+                },
+            });
+
+            // 2. <id>/ligament: 引張方向のリガメント厚さと両脇の耳厚さを積分し、せん断・曲げ・純引張と積層剥離を判定。
+            let max_march = (4.0 * strap.bore_mm).max(20.0);
+            let march_steps = ((max_march / pitch).ceil() as usize).max(1);
+            let march_thickness = |z: f64, dir_u: f64, dir_v: f64| -> f64 {
+                let mut started = false;
+                let mut width = 0.0;
+                for step in 1..=march_steps {
+                    let dist = bore_r + (step as f64 - 0.5) * pitch;
+                    let pt = make_pt(z, c_pull + dir_u * dist, c_trans + dir_v * dist);
+                    if analysis::part_contains(part, pt) {
+                        started = true;
+                        width += pitch;
+                    } else if started || step > 2 {
+                        break;
+                    }
+                }
+                width
+            };
+            let mut area_ahead = 0.0f64;
+            let mut area_side_pos = 0.0f64;
+            let mut area_side_neg = 0.0f64;
+            for iz in 0..n_z {
+                let z = strap.span[0] + (iz as f64 + 0.5) * dz;
+                area_ahead += march_thickness(z, pull_sign, 0.0) * dz;
+                area_side_pos += march_thickness(z, 0.0, 1.0) * dz;
+                area_side_neg += march_thickness(z, 0.0, -1.0) * dz;
+            }
+            let span_len = strap.span[1] - strap.span[0];
+            let eff_edge_mm = area_ahead / span_len;
+            let area_net = area_side_pos + area_side_neg;
+            let lug_loc = {
+                let p_a = make_pt(strap.span[0], c_pull - bore_r - 2.0, c_trans - bore_r - 2.0);
+                let p_b = make_pt(
+                    strap.span[1],
+                    c_pull + pull_sign * (bore_r + eff_edge_mm.max(2.0)),
+                    c_trans + bore_r + 2.0,
+                );
+                Location {
+                    min: std::array::from_fn(|a| p_a[a].min(p_b[a])),
+                    max: std::array::from_fn(|a| p_a[a].max(p_b[a])),
+                }
+            };
+
+            let open_notch = area_ahead <= 1e-6 || area_side_pos <= 1e-6 || area_side_neg <= 1e-6;
+            let (sigma_tear, sigma_bend, sigma_net, governing_mpa) = if open_notch {
+                (f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::INFINITY)
+            } else {
+                // 二面せん断引き抜きのvon Mises相当応力: √3 · F / (2 · A_ahead)
+                let tear = 3.0_f64.sqrt() * strap.pull_newtons / (2.0 * area_ahead);
+                // 両端拘束ブリッジの中央集中荷重による曲げ応力: (F·d/8) / (B·e²/6) = 3·F·d / (4·B·e²)
+                let bend = 0.75 * strap.pull_newtons * strap.bore_mm
+                    / (span_len * eff_edge_mm * eff_edge_mm);
+                // 両脇リガメントの純引張応力: F / A_net
+                let net = strap.pull_newtons / area_net;
+                (tear, bend, net, tear.max(bend).max(net))
+            };
+
+            for plan in &part.manufacturing {
+                let adopted = plan.id == part.adopted;
+                let mat_id = plan
+                    .material
+                    .as_ref()
+                    .or(part.material.as_ref())
+                    .ok_or("validated strap hole lost its material")?;
+                let mat = self
+                    .materials
+                    .iter()
+                    .find(|m| &m.id == mat_id)
+                    .ok_or("validated strap hole lost its material entry")?;
+                let allow_in_plane = mat
+                    .allowable_stress_mpa
+                    .ok_or("missing allowable_stress_mpa")?
+                    / strap.safety_factor;
+                let (allowable_mpa, layer_note) = if plan.process.layering().is_some() {
+                    let allow_inter = mat
+                        .interlayer_allowable_stress_mpa
+                        .ok_or("missing interlayer_allowable_stress_mpa")?
+                        / strap.safety_factor;
+                    let build = plan.orientation.build_vector();
+                    let pull_v = strap.pull_direction.vector();
+                    let cos_sq = (0..3)
+                        .map(|i| build[i] * pull_v[i])
+                        .sum::<f64>()
+                        .powi(2)
+                        .min(1.0);
+                    let inv_sq =
+                        ((1.0 - cos_sq) / allow_in_plane).powi(2) + (cos_sq / allow_inter).powi(2);
+                    let eff = 1.0 / inv_sq.sqrt();
+                    let angle = cos_sq.sqrt().acos().to_degrees();
+                    (
+                        eff,
+                        format!(
+                            "pull {} is {angle:.1}° from build direction ({})",
+                            strap.pull_direction, plan.orientation
+                        ),
+                    )
+                } else {
+                    (
+                        allow_in_plane,
+                        format!("isotropic {} plan", plan.process.name()),
+                    )
+                };
+                let passed = !open_notch && governing_mpa <= allowable_mpa;
+                checks.push(Check {
+                    plan: Some(plan.id.clone()),
+                    adopted,
+                    locations: if passed { Vec::new() } else { vec![lug_loc] },
+                    rule: Rule::StrapStrength,
+                    status: if passed { Status::Pass } else { Status::Fail },
+                    target: format!("{}/ligament", strap.id),
+                    message: if open_notch {
+                        format!(
+                            "strap lug breaks open around bore (front ligament {:.2} mm², side ligaments {:.2}/{:.2} mm²; plan {}); 1 location(s)",
+                            area_ahead, area_side_pos, area_side_neg, plan.id
+                        )
+                    } else {
+                        let suffix = if passed { "" } else { "; 1 location(s)" };
+                        format!(
+                            "governing lug stress {:.2} MPa (tear-out {:.2}, bridge bending {:.2}, net tension {:.2} MPa at {:.1} N, edge {:.2} mm); allowable {:.2} MPa (SF {:.1}; {layer_note}; plan {}){suffix}",
+                            governing_mpa,
+                            sigma_tear,
+                            sigma_bend,
+                            sigma_net,
+                            strap.pull_newtons,
+                            eff_edge_mm,
+                            allowable_mpa,
+                            strap.safety_factor,
+                            plan.id,
+                        )
+                    },
+                });
+            }
+        }
+        Ok(checks)
+    }
+
+    /// 製造寸法公差と温度変化 (定常熱伝導FEMまたは運転温度指定) の熱膨張差を重ね合わせ、
+    /// 最悪条件 (Worst-Case) と二乗和平方根 (RSS) の隙間を検証する。
+    pub fn evaluate_tolerances(&self) -> Result<Vec<Check>, String> {
+        self.validate()?;
+        let mut checks = Vec::new();
+        for tol in &self.tolerances {
+            let part = self
+                .parts
+                .iter()
+                .find(|p| p.id == tol.part)
+                .ok_or("validated tolerance lost its part")?;
+            let wc_band = tol.part_tolerance_mm + tol.mate_tolerance_mm;
+            let rss_band = (tol.part_tolerance_mm.powi(2) + tol.mate_tolerance_mm.powi(2)).sqrt();
+
+            let (thermal_shift_mm, temp_note) = if let Some(t_ref) = tol.reference_temperature_c {
+                let t_op = if let Some(t) = tol.operating_temperature_c {
+                    t
+                } else if let Some(tc_id) = &tol.thermal_case {
+                    match analysis::solve_thermal_judged_max_c(self, tc_id) {
+                        Ok(max_c) => max_c,
+                        Err(reason) => {
+                            checks.push(Check {
+                                plan: None,
+                                adopted: true,
+                                locations: Vec::new(),
+                                rule: Rule::DimensionalTolerance,
+                                status: Status::NotEvaluated,
+                                target: tol.id.clone(),
+                                message: format!(
+                                    "not evaluated: coupled thermal_case {tc_id} could not be resolved ({reason})"
+                                ),
+                            });
+                            continue;
+                        }
+                    }
+                } else {
+                    t_ref
+                };
+                let part_cte = part
+                    .material_id()
+                    .and_then(|id| self.materials.iter().find(|m| &m.id == id))
+                    .and_then(|m| m.thermal_expansion_per_k)
+                    .ok_or("validated tolerance lost part CTE")?;
+                let mate_cte = if let Some(mate_id) = &tol.mate {
+                    self.parts
+                        .iter()
+                        .find(|p| &p.id == mate_id)
+                        .and_then(Part::material_id)
+                        .and_then(|id| self.materials.iter().find(|m| &m.id == id))
+                        .and_then(|m| m.thermal_expansion_per_k)
+                        .ok_or("validated tolerance lost mate CTE")?
+                } else {
+                    tol.mate_thermal_expansion_per_k
+                        .ok_or("validated tolerance lost external mate CTE")?
+                };
+                let (alpha_outer, alpha_inner) = if tol.part_is_outer {
+                    (part_cte, mate_cte)
+                } else {
+                    (mate_cte, part_cte)
+                };
+                let delta_t = t_op - t_ref;
+                let shift = tol.nominal_dimension_mm * (alpha_outer - alpha_inner) * delta_t;
+                (
+                    shift,
+                    format!(
+                        "; thermal shift {:+.4} mm from {t_ref:.1} °C to {t_op:.1} °C (Δα {:+.1e} /K)",
+                        shift,
+                        alpha_outer - alpha_inner
+                    ),
+                )
+            } else {
+                (0.0, String::new())
+            };
+
+            let cold_gap = tol.nominal_gap_mm;
+            let hot_gap = tol.nominal_gap_mm + thermal_shift_mm;
+            let min_mean = cold_gap.min(hot_gap);
+            let max_mean = cold_gap.max(hot_gap);
+            let worst_min = min_mean - wc_band;
+            let worst_max = max_mean + wc_band;
+            let rss_min = min_mean - rss_band;
+            let rss_max = max_mean + rss_band;
+
+            let mut problems = Vec::new();
+            if worst_min < tol.min_gap_mm - 1e-9 {
+                problems.push(format!(
+                    "worst-case min gap {worst_min:.4} mm < required {:.4} mm",
+                    tol.min_gap_mm
+                ));
+            }
+            if let Some(limit_max) = tol.max_gap_mm
+                && worst_max > limit_max + 1e-9
+            {
+                problems.push(format!(
+                    "worst-case max gap {worst_max:.4} mm > allowed {limit_max:.4} mm"
+                ));
+            }
+            let max_clause = match tol.max_gap_mm {
+                Some(limit) => format!(", max ≤ {limit:.4} mm"),
+                None => String::new(),
+            };
+            let summary = format!(
+                "worst-case gap [{worst_min:.4}, {worst_max:.4}] mm, RSS [{rss_min:.4}, {rss_max:.4}] mm (nominal {:.4} mm ±{:.4}/±{:.4} mm over {:.2} mm; required min ≥ {:.4} mm{max_clause}{temp_note}; source: {})",
+                tol.nominal_gap_mm,
+                tol.part_tolerance_mm,
+                tol.mate_tolerance_mm,
+                tol.nominal_dimension_mm,
+                tol.min_gap_mm,
+                tol.source.trim(),
+            );
+            checks.push(Check {
+                plan: None,
+                adopted: true,
+                locations: Vec::new(),
+                rule: Rule::DimensionalTolerance,
+                status: if problems.is_empty() {
+                    Status::Pass
+                } else {
+                    Status::Fail
+                },
+                target: tol.id.clone(),
+                message: if problems.is_empty() {
+                    summary
+                } else {
+                    format!("{}; {summary}", problems.join("; "))
+                },
+            });
+        }
+        Ok(checks)
+    }
 }
 
 /// 検出箇所の軸平行box。単位はmm。図示と、利用者が修正箇所を特定するために使う。
@@ -2688,6 +3749,9 @@ mod tests {
                 min_wall_mm: 1.2,
                 overhang_angle_deg: 45.0,
                 bridge_max_mm: 5.0,
+                max_support_ratio: None,
+                min_support_access_mm: None,
+                min_bed_area_mm2: None,
             },
             orientation: Orientation::facing(up),
             source: "test".into(),
@@ -2746,7 +3810,10 @@ mod tests {
             Process::Fdm {
                 min_wall_mm: 1.2,
                 overhang_angle_deg: 45.0,
-                bridge_max_mm: 5.0
+                bridge_max_mm: 5.0,
+                max_support_ratio: None,
+                min_support_access_mm: None,
+                min_bed_area_mm2: None,
             }
         );
         assert_eq!(plan.orientation.up, Direction::PlusZ);
@@ -2783,6 +3850,9 @@ mod tests {
                     min_wall_mm: -1.0,
                     overhang_angle_deg: 45.0,
                     bridge_max_mm: 5.0,
+                    max_support_ratio: None,
+                    min_support_access_mm: None,
+                    min_bed_area_mm2: None,
                 }
             }),
             ("unknown plan material", |m| {
@@ -2975,6 +4045,9 @@ mod tests {
             materials: vec![],
             snap_fits: vec![],
             connectors: vec![],
+            joints: vec![],
+            strap_holes: vec![],
+            tolerances: vec![],
             analyses: Analyses::default(),
             policy: Policy {
                 min_feature_mm: 1.2,
@@ -3284,6 +4357,256 @@ mod tests {
                 .unwrap_err()
                 .contains("fillet")
         );
+    }
+
+    fn corner_chamfer() -> Shape {
+        Shape::Chamfer {
+            axis: Axis::Y,
+            edge: [2.0, 2.0],
+            distances: [2.0, 4.0],
+            span: [0.0, 10.0],
+            toward: [Direction::PlusX, Direction::PlusZ],
+        }
+    }
+
+    #[test]
+    fn chamfer_fills_triangle_with_asymmetric_distances() {
+        let chamfer = corner_chamfer();
+        // 直線 (x - 2)/2 + (z - 2)/4 <= 1 の内側と境界は含まれ、外側は除かれる。
+        assert!(chamfer.contains([2.1, 5.0, 2.1]));
+        assert!(chamfer.contains([3.0, 5.0, 4.0]));
+        assert!(!chamfer.contains([3.1, 5.0, 4.1]));
+        assert!(!chamfer.contains([1.9, 5.0, 2.1]));
+        assert!(!chamfer.contains([2.1, 10.5, 2.1]));
+        assert_eq!(chamfer.aabb(), ([2.0, 0.0, 2.0], [4.0, 10.0, 6.0]));
+        assert_eq!(chamfer.minimum_dimension(), 2.0);
+
+        let bevel = Shape::Chamfer {
+            axis: Axis::Z,
+            edge: [10.0, 10.0],
+            distances: [3.0, 3.0],
+            span: [0.0, 1.5],
+            toward: [Direction::MinusX, Direction::MinusY],
+        };
+        assert!(bevel.contains([8.5, 8.5, 1.0]));
+        assert!(!bevel.contains([8.4, 8.4, 1.0]));
+        assert_eq!(bevel.aabb(), ([7.0, 7.0, 0.0], [10.0, 10.0, 1.5]));
+        assert_eq!(bevel.minimum_dimension(), 1.5);
+    }
+
+    #[test]
+    fn chamfer_validates_directions_and_distances() {
+        let invalid = |shape: Shape| {
+            let mut m = model();
+            m.parts[0].features.push(Feature {
+                id: "bevel".into(),
+                role: Role::Generic,
+                operation: Operation::Add,
+                shape,
+            });
+            m.validate()
+        };
+        for bad in [
+            Shape::Chamfer {
+                axis: Axis::Y,
+                edge: [2.0, 2.0],
+                distances: [2.0, 2.0],
+                span: [0.0, 10.0],
+                toward: [Direction::PlusZ, Direction::PlusX],
+            },
+            Shape::Chamfer {
+                axis: Axis::Y,
+                edge: [2.0, 2.0],
+                distances: [2.0, 2.0],
+                span: [0.0, 10.0],
+                toward: [Direction::PlusX, Direction::PlusY],
+            },
+            Shape::Chamfer {
+                axis: Axis::Y,
+                edge: [2.0, 2.0],
+                distances: [0.0001, 2.0],
+                span: [0.0, 10.0],
+                toward: [Direction::PlusX, Direction::PlusZ],
+            },
+            Shape::Chamfer {
+                axis: Axis::Y,
+                edge: [2.0, 2.0],
+                distances: [2.0, -1.0],
+                span: [0.0, 10.0],
+                toward: [Direction::PlusX, Direction::PlusZ],
+            },
+            Shape::Chamfer {
+                axis: Axis::Y,
+                edge: [2.0, 2.0],
+                distances: [2.0, 2.0],
+                span: [5.0, 5.0],
+                toward: [Direction::PlusX, Direction::PlusZ],
+            },
+            Shape::Chamfer {
+                axis: Axis::Y,
+                edge: [1e6, 2.0],
+                distances: [2.0, 2.0],
+                span: [0.0, 10.0],
+                toward: [Direction::PlusX, Direction::PlusZ],
+            },
+        ] {
+            assert!(invalid(bad).is_err());
+        }
+        assert!(invalid(corner_chamfer()).is_ok());
+    }
+
+    #[test]
+    fn chamfer_is_not_a_sweep_or_keepout_shape() {
+        let mut with_sweep = model();
+        with_sweep.sweeps.push(Sweep {
+            id: "tool".into(),
+            shape: Some(corner_chamfer()),
+            keepout: None,
+            direction: Direction::PlusZ,
+            distance_mm: Distance::Keyword(DistanceKeyword::Exit),
+            after_step: None,
+        });
+        assert!(
+            with_sweep
+                .validate()
+                .unwrap_err()
+                .contains("box or a cylinder")
+        );
+
+        let mut with_keepout = model();
+        with_keepout.keepouts.push(Keepout {
+            id: "zone".into(),
+            shape: corner_chamfer(),
+            clearance_mm: Clearance {
+                default: 0.0,
+                faces: BTreeMap::new(),
+            },
+            attached_to: None,
+        });
+        assert!(with_keepout.validate().unwrap_err().contains("box"));
+    }
+
+    #[test]
+    fn schema_14_cannot_contain_chamfers_but_accepts_fillets() {
+        let mut m = model();
+        m.parts[0].features.push(Feature {
+            id: "round".into(),
+            role: Role::Generic,
+            operation: Operation::Add,
+            shape: corner_fillet(),
+        });
+        let mut v14_with_fillet = serde_json::to_value(&m).unwrap();
+        v14_with_fillet["schema_version"] = 14.into();
+        assert_eq!(
+            Model::from_json(&v14_with_fillet.to_string())
+                .unwrap()
+                .schema_version,
+            SCHEMA_VERSION
+        );
+
+        m.parts[0].features.push(Feature {
+            id: "bevel".into(),
+            role: Role::Generic,
+            operation: Operation::Add,
+            shape: corner_chamfer(),
+        });
+        let mut v14_with_chamfer = serde_json::to_value(&m).unwrap();
+        v14_with_chamfer["schema_version"] = 14.into();
+        assert!(
+            Model::from_json(&v14_with_chamfer.to_string())
+                .unwrap_err()
+                .contains("chamfer")
+        );
+    }
+
+    #[test]
+    fn chamfer_gusset_and_bottom_bevel_pass_support_free() {
+        let support_status = |features: Vec<Feature>| {
+            let mut m = model();
+            m.policy.voxel_mm = 0.2;
+            m.parts[0].features = features;
+            let checks = voxel::evaluate(&m).unwrap();
+            checks
+                .into_iter()
+                .find(|c| c.rule == Rule::SupportFree)
+                .unwrap()
+                .status
+        };
+        let wall = Feature {
+            id: "wall".into(),
+            role: Role::Wall,
+            operation: Operation::Add,
+            shape: Shape::Box {
+                min: [0.0, 0.0, 0.0],
+                max: [2.0, 8.0, 10.0],
+            },
+        };
+        let shelf = Feature {
+            id: "shelf".into(),
+            role: Role::Mount,
+            operation: Operation::Add,
+            shape: Shape::Box {
+                min: [2.0, 0.0, 8.0],
+                max: [6.0, 8.0, 10.0],
+            },
+        };
+        assert_eq!(
+            support_status(vec![wall.clone(), shelf.clone()]),
+            Status::Fail
+        );
+        let gusset = Feature {
+            id: "gusset".into(),
+            role: Role::Rib,
+            operation: Operation::Add,
+            shape: Shape::Chamfer {
+                axis: Axis::Y,
+                edge: [2.0, 8.0],
+                distances: [4.0, 4.0],
+                span: [0.0, 8.0],
+                toward: [Direction::PlusX, Direction::MinusZ],
+            },
+        };
+        assert_eq!(support_status(vec![wall, shelf, gusset]), Status::Pass);
+
+        // 格子から0.3 mmずれた位置でも、底辺の45°面取りはsupport_freeを通過し、丸めは失敗する。
+        let block = Feature {
+            id: "block".into(),
+            role: Role::Base,
+            operation: Operation::Add,
+            shape: Shape::Box {
+                min: [0.3, 0.0, 0.0],
+                max: [10.3, 8.0, 10.0],
+            },
+        };
+        let bottom_fillet = Feature {
+            id: "bottom_fillet".into(),
+            role: Role::Generic,
+            operation: Operation::Cut,
+            shape: Shape::Fillet {
+                axis: Axis::Y,
+                edge: [0.3, 0.0],
+                radius: 2.0,
+                span: [-1.0, 9.0],
+                toward: [Direction::PlusX, Direction::PlusZ],
+            },
+        };
+        let bottom_chamfer = Feature {
+            id: "bottom_chamfer".into(),
+            role: Role::Generic,
+            operation: Operation::Cut,
+            shape: Shape::Chamfer {
+                axis: Axis::Y,
+                edge: [0.3, 0.0],
+                distances: [2.0, 2.0],
+                span: [-1.0, 9.0],
+                toward: [Direction::PlusX, Direction::PlusZ],
+            },
+        };
+        assert_eq!(
+            support_status(vec![block.clone(), bottom_fillet]),
+            Status::Fail
+        );
+        assert_eq!(support_status(vec![block, bottom_chamfer]), Status::Pass);
     }
 
     #[test]
@@ -4540,5 +5863,151 @@ mod tests {
             message: "too hot".into(),
         });
         assert!(!r.export_allowed());
+    }
+
+    #[test]
+    fn strap_hole_detects_blocked_bore_thin_ligament_and_layer_delamination() {
+        let mut m = model();
+        m.materials = vec![Material {
+            id: "pla".into(),
+            name: "PLA".into(),
+            source: "datasheet".into(),
+            allowable_stress_mpa: Some(30.0),
+            interlayer_allowable_stress_mpa: Some(10.0),
+            ..Material::default()
+        }];
+        m.parts[0].material = Some("pla".into());
+        // 16×16×4 mmの耳に中心(8, 12.5)、内径4 mm (r=2 mm) の穴を開ける。+Y側の縁までの肉厚は16 - 14.5 = 1.5 mm -> 3.0 mm (center_y = 11.0)。
+        m.parts[0].features = vec![
+            add_box("lug", [0.0, 0.0, 0.0], [16.0, 16.0, 4.0]),
+            Feature {
+                id: "hole".into(),
+                role: Role::Generic,
+                operation: Operation::Cut,
+                shape: Shape::Cylinder {
+                    axis: Axis::Z,
+                    center: [8.0, 11.0],
+                    radius: 2.0,
+                    span: [-1.0, 5.0],
+                },
+            },
+        ];
+        m.strap_holes = vec![StrapHole {
+            id: "lanyard".into(),
+            part: "base".into(),
+            axis: Axis::Z,
+            center: [8.0, 11.0],
+            bore_mm: 4.0,
+            span: [0.0, 4.0],
+            pull_direction: Direction::PlusY,
+            pull_newtons: 70.0,
+            safety_factor: 2.0,
+        }];
+        // +Z積層では+Y引張は層内方向 (許容15 MPa) で合格する。
+        let checks = m.evaluate_strap_holes().unwrap();
+        assert!(
+            checks.iter().all(|c| c.status == Status::Pass),
+            "{checks:?}"
+        );
+
+        // +Y積層に変えると+Y引張が層間剥離方向 (許容5 MPa) となり不合格になる。
+        m.parts[0].manufacturing[0].orientation = Orientation::facing(Direction::PlusY);
+        let delam = m.evaluate_strap_holes().unwrap();
+        let lig = delam
+            .iter()
+            .find(|c| c.target == "lanyard/ligament")
+            .unwrap();
+        assert_eq!(lig.status, Status::Fail, "{}", lig.message);
+
+        // 穴を塞ぐとpassageが不合格になる。
+        m.parts[0].manufacturing[0].orientation = Orientation::facing(Direction::PlusZ);
+        m.parts[0].features.pop();
+        let blocked = m.evaluate_strap_holes().unwrap();
+        let pass_chk = blocked
+            .iter()
+            .find(|c| c.target == "lanyard/passage")
+            .unwrap();
+        assert_eq!(pass_chk.status, Status::Fail, "{}", pass_chk.message);
+    }
+
+    #[test]
+    fn tolerance_fit_couples_manufacturing_stackup_with_thermal_expansion() {
+        let mut m = model();
+        m.materials = vec![Material {
+            id: "pla".into(),
+            name: "PLA".into(),
+            source: "datasheet".into(),
+            thermal_conductivity_w_per_mk: Some(0.18),
+            thermal_expansion_per_k: Some(68e-6),
+            ..Material::default()
+        }];
+        m.parts[0].material = Some("pla".into());
+        m.analyses.thermal.push(ThermalCase {
+            id: "motor_warm".into(),
+            part: "base".into(),
+            heat_inputs: vec![HeatInput {
+                region: Region::Box {
+                    min: [-0.1, -0.1, 1.9],
+                    max: [10.1, 10.1, 2.1],
+                },
+                watts: 0.4,
+            }],
+            fixed_temperatures: vec![FixedTemperature {
+                region: Region::Box {
+                    min: [-0.1, -0.1, -0.1],
+                    max: [10.1, 10.1, 0.1],
+                },
+                celsius: 65.0,
+            }],
+            convection: vec![],
+            max_temperature_c: 100.0,
+            voxel_mm: Some(1.0),
+        });
+        // アルミシャフト (23e-6 /K) の中をPLAランナ (part_is_outer = false, 68e-6 /K) が摺動する場合、
+        // 昇温によりPLAがアルミより大きく膨張して隙間が縮まり、焼き付き (worst_min < min_gap_mm) を検出する。
+        m.tolerances = vec![
+            ToleranceFit {
+                id: "safe_pilot".into(),
+                part: "base".into(),
+                mate: None,
+                part_is_outer: true,
+                nominal_dimension_mm: 22.0,
+                nominal_gap_mm: 0.25,
+                part_tolerance_mm: 0.12,
+                mate_tolerance_mm: 0.03,
+                min_gap_mm: 0.05,
+                max_gap_mm: Some(0.55),
+                reference_temperature_c: Some(20.0),
+                operating_temperature_c: None,
+                thermal_case: Some("motor_warm".into()),
+                mate_thermal_expansion_per_k: Some(23e-6),
+                source: "FDM ±0.12 mm + CNC boss ±0.03 mm".into(),
+            },
+            ToleranceFit {
+                id: "seizing_runner".into(),
+                part: "base".into(),
+                mate: None,
+                part_is_outer: false,
+                nominal_dimension_mm: 30.0,
+                nominal_gap_mm: 0.18,
+                part_tolerance_mm: 0.10,
+                mate_tolerance_mm: 0.03,
+                min_gap_mm: 0.03,
+                max_gap_mm: None,
+                reference_temperature_c: Some(20.0),
+                operating_temperature_c: None,
+                thermal_case: Some("motor_warm".into()),
+                mate_thermal_expansion_per_k: Some(23e-6),
+                source: "FDM runner inside Al guide".into(),
+            },
+        ];
+        let checks = m.evaluate_tolerances().unwrap();
+        assert_eq!(checks[0].status, Status::Pass, "{}", checks[0].message);
+        assert_eq!(checks[1].status, Status::Fail, "{}", checks[1].message);
+        assert!(
+            checks[1].message.contains("worst-case min gap"),
+            "{}",
+            checks[1].message
+        );
     }
 }
