@@ -61,7 +61,7 @@ make clean-cache   # 生成cacheを消す
 .venv/bin/typedsolid inspect examples/uno_r4_enclosure.py
 .venv/bin/typedsolid preflight examples/uno_r4_enclosure.py
 .venv/bin/typedsolid catalog arduino_uno_r4_wifi
-.venv/bin/typedsolid schema -o .work/ir-v15.schema.json
+.venv/bin/typedsolid schema -o .work/ir-v16.schema.json
 .venv/bin/typedsolid cache clear .work/cache
 
 # 全検査・Web Viewer GUI・成果物出力

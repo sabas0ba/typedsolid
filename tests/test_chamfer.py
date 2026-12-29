@@ -1,4 +1,4 @@
-"""IR v15のChamfer形状、B-Rep変換、voxel DFM、旧版昇格の検証。"""
+"""IR v15で追加したChamfer形状、B-Rep変換、voxel DFM、旧版昇格の検証。"""
 
 from dataclasses import replace
 import json

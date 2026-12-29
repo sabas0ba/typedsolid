@@ -1,4 +1,4 @@
-"""TypedSolid IR v15 の JSON Schema (Draft 2020-12) 生成。
+"""TypedSolid IR v16 の JSON Schema (Draft 2020-12) 生成。
 
 エディタ補完、CIでの静的検証、およびcoding agentがIR JSONを生成・検証する際の機械可読な契約として使う。
 Rust coreの `#[serde(deny_unknown_fields)]` と値域制約に合わせ、`additionalProperties: false` を設定する。
@@ -6,9 +6,9 @@ Rust coreの `#[serde(deny_unknown_fields)]` と値域制約に合わせ、`addi
 
 from __future__ import annotations
 
-__all__ = ["SCHEMA_VERSION_V15", "ir_json_schema"]
+__all__ = ["SCHEMA_VERSION_V16", "ir_json_schema"]
 
-SCHEMA_VERSION_V15 = 15
+SCHEMA_VERSION_V16 = 16
 
 _ID_PATTERN = r"^[a-z][a-z0-9_]{0,63}$"
 _RULES = [
@@ -33,11 +33,11 @@ def _vec(length: int, *, min_val: float = -1e6, max_val: float = 1e6) -> dict:
 
 
 def ir_json_schema() -> dict:
-    """TypedSolid IR v15 の正規化済み JSON Schema (Draft 2020-12) を返す。"""
+    """TypedSolid IR v16 の正規化済み JSON Schema (Draft 2020-12) を返す。"""
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$id": "https://github.com/sabas0ba/typedsolid/schemas/ir-v15.schema.json",
-        "title": "TypedSolid IR v15 Model",
+        "$id": "https://github.com/sabas0ba/typedsolid/schemas/ir-v16.schema.json",
+        "title": "TypedSolid IR v16 Model",
         "description": "CADカーネル非依存の意味付きソリッドモデル中間表現 (単位: mm)。全Addの和から全Cutの和を差し引く。",
         "type": "object",
         "additionalProperties": False,
@@ -46,8 +46,8 @@ def ir_json_schema() -> dict:
             "schema_version": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": SCHEMA_VERSION_V15,
-                "default": SCHEMA_VERSION_V15,
+                "maximum": SCHEMA_VERSION_V16,
+                "default": SCHEMA_VERSION_V16,
                 "description": "現行版は15。Rust coreは1〜14の旧版も読み込み時に15へ昇格する。",
             },
             "units": {"type": "string", "const": "mm"},
@@ -206,6 +206,17 @@ def ir_json_schema() -> dict:
                     "role": {"$ref": "#/$defs/Role"},
                     "operation": {"$ref": "#/$defs/Operation"},
                     "shape": {"$ref": "#/$defs/Shape"},
+                    "rotation": {"$ref": "#/$defs/Rotation"},
+                },
+            },
+            "Rotation": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["axis", "angle_deg", "pivot"],
+                "properties": {
+                    "axis": {"$ref": "#/$defs/Axis"},
+                    "angle_deg": {"type": "number", "minimum": -360, "maximum": 360},
+                    "pivot": _vec(3),
                 },
             },
             "Orientation": {

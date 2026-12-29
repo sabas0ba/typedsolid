@@ -8,7 +8,7 @@ Agentは最初から重いSTL書き出し (`export`) を実行せず、ミリ秒
 
 ```mermaid
 flowchart TD
-    A["1. 仕様・出典の確認 (typedsolid catalog --json)"] --> B["2. モデル定義の生成 (Python DSL または IR v15 JSON)"]
+    A["1. 仕様・出典の確認 (typedsolid catalog --json)"] --> B["2. モデル定義の生成 (Python DSL または IR v16 JSON)"]
     B --> C["3. 静的Lint・製造姿勢シミュレーション (typedsolid lint / orient / preflight --json)"]
     C -- "TS000-TS013 検出 または 姿勢変更推奨" --> B
     C -- "0 errors" --> D["4. 3D幾何・可動機構・製造法別DFM・FEM検査 (typedsolid check --cache-dir .work/cache --json)"]
@@ -32,12 +32,12 @@ typedsolid catalog arduino_uno_r4_wifi --json
 2. `overall_height_mm`、`pcb_thickness_mm`、取付穴径、コネクタ位置のいずれかが `null` (資料に寸法線なし) の場合は、勝手に数値を捏造せず、利用者に実測値・datasheet値を求めるか、説明用の仮値である旨を `source` / `PlugSource` に明記する。
 3. ネジ (`ScrewSpec`、`InsertSpec`)、材料 (`Material`)、製造案 (`ManufacturingPlan`) の `source` 欄には `"TODO"` や `"TBD"` を残さない (`TS008` が警告する)。
 
-### 2. モデル記述の原則 (Python DSL と IR v15 JSON)
+### 2. モデル記述の原則 (Python DSL と IR v16 JSON)
 
 Agentは以下の2経路のいずれかでモデルを生成できる。
 
 - **Python DSL (推奨)**: 型情報 (`py.typed` 同梱) と高水準構築helper (筐体用の `box_shell`・`mating_lip`・`vent_slits`・`standoff_gussets`、整理・収納用の `grid_bin`・`grid_baseplate`・`tool_slots`・`cable_comb`、機構・ストラップ・モータ実装用の `hinge_joint`・`slider_joint`・`strap_hole`・`motor_mount`、製造姿勢自動最適化の `recommend_part_orientations`・`apply_recommended_orientations`、および `Placement`・`screw_fixing`・`connector_opening`・`snap_fit`) を使い、少ない記述量で整合したfeature群と検査宣言を同時に組み立てる。
-- **IR v15 JSON直接生成**: 言語非依存でJSONを出力する場合は、まず `typedsolid schema -o .work/ir-v15.schema.json` で Draft 2020-12 JSON Schema を取得し、それに準拠したJSONを生成する。生成した `model.json` はそのまま `typedsolid lint / check / view / export` に渡せる。
+- **IR v16 JSON直接生成**: 言語非依存でJSONを出力する場合は、まず `typedsolid schema -o .work/ir-v16.schema.json` で Draft 2020-12 JSON Schema を取得し、それに準拠したJSONを生成する。生成した `model.json` はそのまま `typedsolid lint / check / view / export` に渡せる。
 
 モデル記述時に必ず守る不変条件は次の4点である。
 

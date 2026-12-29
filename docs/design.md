@@ -37,13 +37,15 @@ JSONは初期のFFI・保存境界であり、Python scriptの文字列を評価
 
 部品catalogはIRを組み立てるための寸法データであり、検証には関与しない。catalogが返す`Keepout`と`Feature`は手で書いたものと区別されず、同じRust coreで検証される。値はすべて公式資料が寸法線として与える数値に限り、記載のない項目は`None`として利用側に指定を求める。詳細は [部品catalog](catalog.md) を参照する。
 
-## IR v15
+## IR v16
 
-- 長さはmm。座標は右手系で全Part共通、+Zを上方とする。IR自体は単一の組立座標系で表し、Python APIの`Placement` (立方体の回転群 $SO(3, \mathbb{Z})$ の24姿勢 + 並進)、鏡映反転、配列複製が整数行列演算により丸め誤差なくIR座標へ展開する。任意角の非軸平行primitiveは扱わない。
-- `Model`は`schema_version=15`、`parts`、`keepouts`、`sweeps`、`assembly`、`fasteners`、`materials`、`snap_fits`、`connectors`、`analyses`、`policy`を持つ。`analyses`は解析ケースを持たなければ出力を省く。Python側では`Model.from_json`により旧版を含む任意のJSONから正規化済みの`Model`を復元できる。
+- 長さはmm。座標は右手系で全Part共通、+Zを上方とする。IR自体は単一の組立座標系で表し、Python APIの`Placement` (立方体の回転群 $SO(3, \mathbb{Z})$ の24姿勢 + 並進)、鏡映反転、配列複製が整数行列演算により丸め誤差なくIR座標へ展開する。primitive自体は軸平行に限り、任意角の配置は`Feature`の`rotation`で表す。
+- `Model`は`schema_version=16`、`parts`、`keepouts`、`sweeps`、`assembly`、`fasteners`、`materials`、`snap_fits`、`connectors`、`analyses`、`policy`を持つ。`analyses`は解析ケースを持たなければ出力を省く。Python側では`Model.from_json`により旧版を含む任意のJSONから正規化済みの`Model`を復元できる。
 - `Part`は単独の製造部品。`Feature`のIDはPart内で一意、Part IDとKeepout IDは各名前空間内で一意とする。
 - `Part`は製造案`manufacturing` (1〜16件) と、そのうち採用する案のid`adopted`を持つ。IRに記述した座標は組立状態の姿勢であり、製造時の姿勢は製造案が持つ。詳細は [製造案](#製造案) を参照する。
-- `Feature`は`shape`、`role`、`operation`を持つ。roleは`base/wall/mount/rib/generic`。roleだけで強度を保証しない。
+- `Feature`は`shape`、`role`、`operation`と、任意の`rotation`を持つ。roleは`base/wall/mount/rib/generic`。roleだけで強度を保証しない。
+- `rotation`は`pivot`を通り`axis`に平行な直線まわりに、右手系で`angle_deg` (-360〜360) 回す回転で、`shape`を軸平行に記述したうえで全体を回す。点の包含は逆回転した点を`shape`で判定し、部品の外接boxは回した8頂点から求める。Python APIの`tilt_feature`は同じ軸の回転を1つに合成し、異なる軸の回転は1つの軸平行な直線まわりの回転にならないため拒否する。`Placement`、直角回転、鏡映は`rotation`の軸・角度・pivotも同じ行列で移す。
+- `rotation`を持つfeatureは、snap fitの`beam`・`hook`とコネクタの`opening`には使えない。これらはboxの面を前提とするためである。keepoutと掃引の形状は回転を持たない。
 - `shape`は`kind`で分岐する。`box`は`min`/`max`、`cylinder`は`axis`、軸に垂直な平面上の`center`、`radius`、軸方向の`span`を持つ。cylinderは軸平行に限る。
 - `fillet`は軸平行の辺に沿う丸みで、`axis`、軸に垂直な平面上の辺の位置`edge` (並びは`center`と同じ)、`radius`、`span`、辺から正方形を取る2方向`toward` (軸に垂直な2軸を`edge`と同じ順に並べる) を持つ。形は一辺`radius`の正方形の柱から、奥の角を軸とする半径`radius`の円柱を引いたものである。`add`では凹んだ内角を埋め、`cut`では凸の辺を丸める。OCCTのedge選択は使わず、boxとcylinderのBooleanで作る。掃引やkeepoutの形状には使えない。
 - `chamfer`は軸平行の辺に沿う面取り (直角三角柱) で、`axis`、`edge`、2方向の面取り幅`distances` (`[d0, d1]`)、`span`、`toward` (軸に垂直な2軸を`edge`と同じ順に並べる) を持つ。形は`edge`から`toward`の2方向へそれぞれ`distances[0]`、`distances[1]`離れた2点を結ぶ直角三角形を`span`の範囲に押し出した柱である。`add` (`inner_chamfer`) では凹んだ内角を直線勾配で埋めて45°支持面やリブ (gusset) を作り、`cut` (`bevel_edge`) では凸の辺を面取りする。FDMで造形板に接する底面の外辺は、`fillet`で丸めると接線が水平に近づいて`support_free`で不合格となるが、45°の`chamfer`なら支持材なしで造形できる。OCCTのedge選択は一切使わず、明示座標の三角形断面を直接押し出して生成する。掃引やkeepoutの形状には使えない。
@@ -71,7 +73,7 @@ JSONは初期のFFI・保存境界であり、Python scriptの文字列を評価
 
 ### 旧版からの昇格
 
-`schema_version`が1〜14のJSONは、読み込み時に順に昇格してv15へ変換する。いずれも対応は一意に定まる。
+`schema_version`が1〜15のJSONは、読み込み時に順に昇格してv16へ変換する。いずれも対応は一意に定まる。
 
 - v1→v2: v1は軸平行box、一様clearance、単一accessだけを表現できる。`bounds`は`shape`の`kind=box`へ、数値の`clearance_mm`は`{"default": n}`へ、`access`の文字列は1要素の配列へ、`null`は空配列へ移す。
 - v2→v3: v2は分解手順を持たないため、空の`assembly`を補う。v2の入力に`assembly`が現れた場合は拒否する。
@@ -87,8 +89,9 @@ JSONは初期のFFI・保存境界であり、Python scriptの文字列を評価
 - v12→v13: v12は解析ケースと解析の材料定数を持たないため、そのまま受理する。v12の入力に`analyses`か、材料の`elastic`、`allowable_stress_mpa`、`interlayer_allowable_stress_mpa`、`thermal_conductivity_w_per_mk`が現れた場合は拒否する。
 - v13→v14: v13はfilletの形状を持たないため、そのまま受理する。v13の入力に`kind`が`fillet`の形状が現れた場合は拒否する。
 - v14→v15: v14はchamferの形状を持たないため、そのまま受理する。v14の入力に`kind`が`chamfer`の形状が現れた場合は拒否する。
+- v15→v16: v15はfeatureの回転を持たないため、そのまま受理する。v15の入力に`rotation`が現れた場合は拒否する。
 
-出力は常にv15で、旧版では書き出さない。Python APIの`Keepout(access=...)`は、`to_json`が同じ規則で`Sweep`へ展開する省略形として残す。
+出力は常にv16で、旧版では書き出さない。Python APIの`Keepout(access=...)`は、`to_json`が同じ規則で`Sweep`へ展開する省略形として残す。
 
 ## 検査と出力
 

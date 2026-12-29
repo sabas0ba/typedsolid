@@ -10,11 +10,12 @@ import ast
 from collections import deque
 from dataclasses import asdict, dataclass
 import json
+import math
 from pathlib import Path
 import re
 from typing import Literal
 
-from .model import Box, Chamfer, Cylinder, Direction, Fillet, Model, Shape
+from .model import Box, Chamfer, Cylinder, Direction, Feature, Fillet, Model, Rotation, Shape
 
 __all__ = ["LintIssue", "LintReport", "lint_model", "lint_python_source"]
 
@@ -94,6 +95,32 @@ def _shape_aabb(shape: Shape) -> tuple[tuple[float, float, float], tuple[float, 
             far = shape.edge[slot] + sign * shape.distances[slot]
             low[idx], high[idx] = min(shape.edge[slot], far), max(shape.edge[slot], far)
     return (low[0], low[1], low[2]), (high[0], high[1], high[2])
+
+
+def _feature_aabb(feature: Feature) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """置いた形状の軸平行境界box。回した形状では、回す前のAABBの8頂点を回した外接boxとする。"""
+    low, high = _shape_aabb(feature.shape)
+    rotation = feature.rotation
+    if rotation is None:
+        return low, high
+    angle = math.radians(rotation.angle_deg)
+    c, s = math.cos(angle), math.sin(angle)
+    a = _AXES.index(rotation.axis)
+    u, v = [i for i in range(3) if i != a]
+    if a == 1:
+        # y軸まわりの右手系は (z, x) の面で回る。
+        u, v = v, u
+    corners = []
+    for corner in range(8):
+        point = [high[i] if corner >> i & 1 else low[i] for i in range(3)]
+        du, dv = point[u] - rotation.pivot[u], point[v] - rotation.pivot[v]
+        point[u] = rotation.pivot[u] + c * du - s * dv
+        point[v] = rotation.pivot[v] + s * du + c * dv
+        corners.append(point)
+    return (
+        (min(p[0] for p in corners), min(p[1] for p in corners), min(p[2] for p in corners)),
+        (max(p[0] for p in corners), max(p[1] for p in corners), max(p[2] for p in corners)),
+    )
 
 
 def _aabb_overlaps_volume(
@@ -204,8 +231,8 @@ def lint_model(model: Model) -> list[LintIssue]:
     voxel_mm = model.policy.voxel_mm
 
     for part, norm_part in zip(model.parts, normalized["parts"]):
-        adds = [(feat, _shape_aabb(feat.shape)) for feat in part.features if feat.operation == "add"]
-        cuts = [(feat, _shape_aabb(feat.shape)) for feat in part.features if feat.operation == "cut"]
+        adds = [(feat, _feature_aabb(feat)) for feat in part.features if feat.operation == "add"]
+        cuts = [(feat, _feature_aabb(feat)) for feat in part.features if feat.operation == "cut"]
 
         # TS005: 付加形状のAABB連結グラフが分断されている場合、必ず single_solid に落ちる。
         if len(adds) >= 2:
@@ -230,9 +257,9 @@ def lint_model(model: Model) -> list[LintIssue]:
                 )
 
         # TS006: 同一部品内で operation と shape が完全一致する重複 feature。
-        seen_shapes: dict[tuple[str, Shape], str] = {}
+        seen_shapes: dict[tuple[str, Shape, Rotation | None], str] = {}
         for feat in part.features:
-            key = (feat.operation, feat.shape)
+            key = (feat.operation, feat.shape, feat.rotation)
             if key in seen_shapes:
                 issues.append(
                     LintIssue(
@@ -261,7 +288,8 @@ def lint_model(model: Model) -> list[LintIssue]:
                 )
                 continue
 
-            if isinstance(cut_feat.shape, Cylinder):
+            # 回した円柱の端面は軸平行の面ではないため、共面の判定は軸平行の穴に限る。
+            if isinstance(cut_feat.shape, Cylinder) and cut_feat.rotation is None:
                 a_idx = _AXES.index(cut_feat.shape.axis)
                 env_low = min(box[0][a_idx] for box in overlapping_adds)
                 env_high = max(box[1][a_idx] for box in overlapping_adds)
@@ -315,7 +343,10 @@ def lint_model(model: Model) -> list[LintIssue]:
                 else max(box[1][up_axis_idx] for _, box in adds)
             )
             for cut_feat, _ in cuts:
-                if isinstance(cut_feat.shape, Fillet) and cut_feat.shape.axis != up_dir[-1]:
+                if (
+                    isinstance(cut_feat.shape, Fillet) and cut_feat.rotation is None
+                    and cut_feat.shape.axis != up_dir[-1]
+                ):
                     plane = [i for i in range(3) if i != _AXES.index(cut_feat.shape.axis)]
                     slot = plane.index(up_axis_idx)
                     if abs(cut_feat.shape.edge[slot] - bed_coord) <= 1e-6 and cut_feat.shape.toward[slot] == up_dir:

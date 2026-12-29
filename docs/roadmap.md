@@ -11,7 +11,7 @@ M0は初期実装の範囲であり、製造可能性全体を保証する段階
 
 ## M1: 実用筐体の構造と寸法
 
-- 円柱・穴・boss、軸平行の辺の丸み (`Fillet`) と面取り (`Chamfer`: IR v15、OCCTのedge選択を使わず明示座標の直角三角柱で表現)、24通りの軸平行剛体変換 (`Placement`)・鏡映反転・配列複製、筐体構築helper (すべて対応済み)
+- 円柱・穴・boss、軸平行の辺の丸み (`Fillet`) と面取り (`Chamfer`: IR v15、OCCTのedge選択を使わず明示座標の直角三角柱で表現)、24通りの軸平行剛体変換 (`Placement`)・鏡映反転・配列複製、軸平行な直線まわりの任意角の回転 (`tilt_feature`: IR v16)、筐体構築helper (すべて対応済み)
 - 部品catalog、基板寸法と出典 (13基板、直角回転・裏返し配置対応)、支持面への接触指定、コネクタ位置と開口 (対応済み)
 - 最終肉厚、接続部断面の保守的な検査 (対応済み)。slendernessは後続
 - 閉空洞、印刷姿勢、overhang/bridgeの検査 (対応済み)。slicerでの評価との突合
@@ -74,7 +74,7 @@ fixtureは `tests/test_enclosure_fixtures.py` が持つ。上面の開いた36×
 - **追加物理シミュレーション (自重・熱弾性連成・固有振動数・転倒安定性)** (対応済み): `Material` に密度 (`density_kg_per_m3`) と線膨張係数 (`thermal_expansion_per_k`) を追加し、`StructuralCase` での自重・加速度体積力 (`acceleration_m_per_s2`) と定常温度場からの熱膨張・熱応力・熱反りの連成 (`thermal_case` + `reference_temperature_c`)、整合質量行列と2次元部分空間逆反復法による第1次固有振動数解析 (`ModalCase` / `Rule::Modal` / 表面モード形状 `Quantity::ModeShape`)、および複数部品と収納物 (`Payload`) を合わせた重心・接地2次元凸包・静的転倒角解析 (`StabilityCase` / `Rule::Stability`) を3段格子収束判定付きで実装した。
 - **整理・収納モジュールと作例** (対応済み): 42 mm等任意ピッチのスタッカブル収納ビン (`grid_bin`: 仕切り、指すくいR、45°サポートレスラベル棚、45°底面嵌合ステップ)、位置決めリブ付きベースプレート (`grid_baseplate`)、工具スロット・Keepout・抜き出しSweep・転倒解析Payload一括生成 (`tool_slots`)、および抜け止めスリット付きケーブルコーム (`cable_comb`) を `typedsolid.storage` として整備し、`examples/desk_organizer.py` で検証した。
 - **造形実現性・姿勢最適化・物理可動機構・ストラップ・熱連成寸法公差** (対応済み): 過大サポート体積比・除去不能な内部閉塞サポート・造形板初層密着面積の評価 (`Rule::PrintFeasibility`) と製造姿勢自動最適化 (`typedsolid orient` / `typedsolid.orient`)、回転ヒンジ・並進スライダの全可動域にわたる途中干渉・動作隙間・軸受係合検査 (`Rule::MechanismMotion` / `Joint`)、ストラップ穴の貫通・引き抜き/曲げ破断・層間剥離検査 (`Rule::StrapStrength` / `StrapHole`)、モータ回転高調波との共振離調 (`ModalCase.excitation_hz`)、および定常熱伝導FEMと製造公差を重ね合わせた隙間検証 (`Rule::DimensionalTolerance` / `ToleranceFit`) を高水準ビルダ `typedsolid.mechanism` と作例 `examples/smart_actuator_case.py` とともに実装した。
-- **CLI・Linter・Web Viewer GUI・Agent連携** (対応済み): 統合CLI (`typedsolid lint / inspect / orient / schema / preflight / check / view / serve / export / catalog / cache / external`)、CAD固有の高速静的Linter (`TS000`〜`TS013`)、IR v15 JSON Schema、`py.typed`、およびファイル監視自動再build付きのローカル3D Web Viewer GUIと [Agent生成フロー](agent-workflow.md) を整備した。
+- **CLI・Linter・Web Viewer GUI・Agent連携** (対応済み): 統合CLI (`typedsolid lint / inspect / orient / schema / preflight / check / view / serve / export / catalog / cache / external`)、CAD固有の高速静的Linter (`TS000`〜`TS013`)、IR v16 JSON Schema、`py.typed`、およびファイル監視自動再build付きのローカル3D Web Viewer GUIと [Agent生成フロー](agent-workflow.md) を整備した。
 - **後続**: スリットの端やlipの付け根など丸み・面取りのない鋭い内角の応力は特異点であり、壁の要素でも収束しない。軸に傾いた壁、形状に沿う要素、接触、ネジの締結力、放射は未対応である。
 
 ## 後続判断
