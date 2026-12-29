@@ -4,7 +4,7 @@ export PYO3_PYTHON := $(CURDIR)/.venv/bin/python
 export VIRTUAL_ENV := $(CURDIR)/.venv
 export TMPDIR := $(CURDIR)/.work/tmp
 
-.PHONY: check lint rust-check python-build python-test js-test viewer-image viewer-check example clean-cache fmt audit
+.PHONY: check lint rust-check python-build python-test js-test viewer-image viewer-check example site clean-cache fmt audit
 
 check: rust-check js-test python-test lint
 
@@ -48,6 +48,9 @@ viewer-check: python-build viewer-image
 
 example: python-build
 	python examples/board_tray.py --output .work/board-tray
+
+site: python-build
+	python scripts/build-site.py --output .work/site --cache-dir .work/cache
 
 clean-cache:
 	python -m typedsolid.cache clear .work/cache

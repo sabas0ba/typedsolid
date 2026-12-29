@@ -1,16 +1,59 @@
 # TypedSolid
 
-意味情報と設計・製造ルールを持つプログラマブルなソリッドモデリング基盤です。Rust coreが意味付き中間表現 (IR v15) とルール・解析の判定を担い、Python APIとCadQuery/OCCT backendからB-Rep・STL/STEP・検査図表・3D viewerを生成します。
+設計意図と製造ルールをモデルに含めて検証できる、プログラマブルなソリッドモデリング基盤です。  
+Rust コアが意味付き中間表現（IR v15）と検証・解析を担い、Python API と CadQuery/OCCT バックエンドから B-Rep・STL/STEP・検査図・3D ビューアを出力します。
 
-軸平行のbox、円柱、辺の丸み (`Fillet`)、辺の面取り (`Chamfer`: 45°支持面やgusset、外辺面取り) をOCCTの面番号・辺選択に依存せず組み立て、24通りの軸平行剛体変換 (`Placement`)・鏡映反転・配列複製、高水準の筐体構築helper (`box_shell`、`mating_lip`、`vent_slits`、`standoff_gussets`)、整理・収納モジュールhelper (`grid_bin`、`grid_baseplate`、`tool_slots`、`cable_comb`)、および可動機構・ストラップ・モータ実装helper (`hinge_joint`、`slider_joint`、`strap_hole`、`motor_mount`) を利用できます。最終solid数、基板・工具用keepout、掃引アクセス、部品間干渉、分解経路に加え、回転ヒンジ・並進スライダの全可動域にわたる途中噛み込み・動作隙間・軸受係合 (`mechanism_motion`) と、ストラップ穴の貫通径・引きちぎれ・層間剥離 (`strap_strength`) を検証します。IRから直接rasterizeしたvoxel上では製造法別 (FDM、光造形、3軸切削、2枚型射出成形) の最終肉厚・接続部断面・閉空洞・サポート要否・過大サポート体積比・除去不能な閉塞サポート・初層密着面積 (`print_feasibility`)・排出路・工具到達・undercut等を検査し、`typedsolid orient` (`recommend_part_orientations` / `apply_recommended_orientations`) により造形シミュレーションに基づく最適製造姿勢の選択と形状修正提案を行えます。ネジ固定 (セルフタップ、熱圧入インサート、座ぐり穴を含む頭ポケット干渉) とsnap fit (矩形断面の片持ち梁)、コネクタ開口の整合も実形状と照合します。公式datasheetの寸法線に基づく13基板の部品catalogは直角回転と裏返し配置に対応します。物理シミュレーションとして、線形弾性 (表面荷重に加え自重・加速度G荷重と定常温度場からの熱膨張・熱応力・熱反りの連成に対応)、定常熱伝導、固有振動数とモータ加振高調波の共振離調 (`ModalCase`: 整合質量行列と逆反復法による最低次固有振動数、加振周波数帯回避、3Dモード形状分布)、製造寸法公差と定常熱伝導FEM昇温による熱膨張差の重ね合わせ検証 (`ToleranceFit` / `dimensional_tolerance`: 最悪条件およびRSS隙間)、ならびに収納物の質量を含む重心・接地凸包・静的転倒角 (`StabilityCase`) を、薄肉壁要素 (`BoxMesh`)・八分木細分・代数的マルチグリッドを組み合わせた自作voxel解析器で3段の格子収束を確認して判定します。収束しない量と拘束・荷重近傍の応力は合格に変えず未評価として残します。統合CLI (`typedsolid lint / inspect / orient / schema / preflight / check / view / serve / export / catalog / cache / external`)、CAD固有の高速静的Linter (`TS000`〜`TS013`)、IR v15 JSON Schema、およびファイル監視付きのローカル3D Web Viewer GUIを備えています。
+## 主な特徴
 
-- [設計と検査範囲](docs/design.md)
-- [Agent生成フローと言語エコシステム](docs/agent-workflow.md)
-- [部品catalog](docs/catalog.md)
-- [既存ケースとの比較](docs/comparison.md)
-- [セットアップ・CLI・作例・テスト](docs/development.md)
-- [開放筐体の作例とE2E test](docs/development.md#開放筐体の作例)
-- [ロードマップ](docs/roadmap.md)
-- [依存調査と固定方針](docs/dependencies.md)
+- **トポロジ番号に依存しないモデリング**  
+  軸平行の直方体・円柱・丸み（`Fillet`）・面取り（`Chamfer`）を明示座標で組み立てます。OCCT の面番号・辺番号に依存せず、24 通りの軸平行剛体変換、鏡映、配列複製や筐体・収納・機構向けのヘルパーを備えます。
+- **設計・組立・製造ルールの自動検証**  
+  最終ソリッド数、基板や工具の確保領域（キープアウト）、掃引アクセス、部品間干渉、分解経路、ネジ固定、スナップフィット、コネクタ開口、可動機構の動作干渉、ストラップ穴強度、熱膨張を含む寸法公差を検査します。
+- **製造法別の造形性検査と姿勢最適化**  
+  IR から直接生成したボクセル格子上で、FDM・光造形（SLA/MSLA）・3 軸切削・2 枚型射出成形ごとの肉厚、接続部断面、閉空洞、サポート要否、閉塞サポート、初層密着面積、工具到達、アンダーカットなどを検査します。`typedsolid orient` で候補姿勢の比較と推奨姿勢の選択も行えます。
+- **内蔵ボクセル FEM による物理解析**  
+  外部ソルバやメッシャを使わず、線形弾性（表面荷重・自重・G 荷重・熱弾性連成）、定常熱伝導、固有振動数・共振回避、静的転倒角を 3 段の格子収束判定付きで評価します。未収束の量や拘束・荷重近傍の応力は合格にせず未評価として残します。
+- **CLI・静的 Linter・3D ビューア**  
+  統合 CLI（`typedsolid`）、CAD 向けの静的 Linter（`TS000`〜`TS013`）、IR v15 JSON Schema、および外部依存なしでブラウザ表示できる単体 HTML の 3D ビューア（ライブ再ビルド対応）を備えます。
 
-Linux x86_64 / CPython 3.12を検証対象とします。評価結果は宣言したルールの検査記録であり、印刷可能性や構造安全の認証ではありません。Apache-2.0 license。
+## オンラインデモとドキュメント
+
+`main` ブランチへの反映時に、GitHub Actions でドキュメントサイトと作例のインタラクティブ 3D ビューア（WebGL）を GitHub Pages に公開します。
+
+- オンラインドキュメント・3D デモ: <https://sabas0ba.github.io/typedsolid/>
+- 公開ワークフロー: [`.github/workflows/pages.yml`](.github/workflows/pages.yml)
+
+ローカルでドキュメントサイトと 3D デモを生成する手順は [開発・実行ガイド](docs/development.md#ドキュメントサイトとオンラインデモの生成) を参照してください。
+
+## クイックスタート
+
+```bash
+# 静的 Lint とモデル確認（CadQuery 不要・高速）
+.venv/bin/typedsolid lint examples/uno_r4_enclosure.py --strict
+.venv/bin/typedsolid preflight examples/uno_r4_enclosure.py
+
+# 全検査・単体 3D ビューア出力・STL/STEP 書き出し
+.venv/bin/typedsolid check examples/uno_r4_enclosure.py --cache-dir .work/cache
+.venv/bin/typedsolid view examples/uno_r4_enclosure.py -o .work/uno-viewer.html --cache-dir .work/cache
+.venv/bin/typedsolid export examples/uno_r4_enclosure.py -o .work/uno-r4 --cache-dir .work/cache
+```
+
+環境構築の詳細は [開発・実行ガイド](docs/development.md) を参照してください。
+
+## ドキュメント
+
+| ドキュメント | 内容 |
+| --- | --- |
+| [設計と検査仕様](docs/design.md) | 責務境界、IR v15、製造案、各検査ルール、3D ビューア、FEM 解析の仕様 |
+| [開発・実行ガイド](docs/development.md) | セットアップ、CLI、`make` コマンド、作例、Python API、サイト生成、CI 方針 |
+| [エージェント生成フロー](docs/agent-workflow.md) | コーディングエージェント向けの生成・検証手順と静的 Lint 診断コード（`TS000`〜`TS013`） |
+| [部品カタログ](docs/catalog.md) | 公式データシートに基づく登録基板 13 種の寸法・座標系・出典 |
+| [既存ケースとの比較](docs/comparison.md) | 第三者の既存 STL モデルへ外部形状検査を適用した手順と結果 |
+| [開発ロードマップ](docs/roadmap.md) | マイルストーン別の実装状況と未対応範囲 |
+| [依存調査と固定方針](docs/dependencies.md) | 依存パッケージ・ツールチェーンの固定版とセキュリティ照合記録 |
+
+## 対象環境と注意事項
+
+- 検証対象は **Linux x86_64 / CPython 3.12** です。
+- 評価結果は宣言したルールに対する検査記録であり、実機での印刷可能性や構造安全を認証するものではありません。
+- ライセンス: [Apache-2.0](LICENSE)

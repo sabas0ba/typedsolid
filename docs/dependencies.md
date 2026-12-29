@@ -1,64 +1,67 @@
-# 依存調査
+# 依存調査と固定方針
 
-調査日: 2026-09-05。利用者の承認に基づき、project専用環境に導入した。lock対象はRust 21 package、Python 45 distribution、合計66件。OSV APIの版指定照合で該当advisoryは0件、全版の公開日時はcutoffの2026-08-29以前である。これは未知の脆弱性や配布物の安全性を保証するものではない。
+## 初期調査（2026-09-05）
 
-## 直接依存とtoolchain
+プロジェクト専用環境に導入したロック対象は Rust 21 パッケージ、Python 45 ディストリビューションの計 66 件である。OSV API による版指定照合で該当アドバイザリは 0 件、全版の公開日時は cutoff（2026-08-29）以前であることを確認した。これは未知の脆弱性や配布物の完全な安全性を保証するものではない。
 
-| 対象 | 固定版 | 目的・保守・publishの確認 |
-|---|---|---|
-| Rust | 1.97.1 | Rust公式release、2026-07-16。1.97.0等のLLVM誤compile修正を含む。公式manifestのSHA-256で各componentを固定 |
-| PyO3 | 0.29.2 | 2026-08-05。Python native binding。複数contributorの継続開発。現行maintainerの権限人数は未確定 |
-| serde | 1.0.228 | 2025-09-27。型付きIRのserialization。保守は特定maintainerへの集中がある。境界をJSON schemaに限定し、代替移行可能にする |
-| serde_json | 1.0.149 | 2026-01-06。JSON入出力。serde系の保守集中を共有する |
-| maturin | 1.15.0 | 2026-08-24。PyPI表示のmaintainerは2名。Trusted Publishingとrelease workflowのprovenanceを確認 |
-| CadQuery | 2.8.0 | 2026-06-21。PyPI表示のmaintainerは3名。Trusted Publishingは未使用。coreから分離したoptional backendとして採用 |
-| actions/checkout | v7.0.1 / `3d3c42e5aac5ba805825da76410c181273ba90b1` | GitHub公式。2026-07-20公開、releaseとcommitを照合。credential永続化を無効化 |
-| nixpkgs | `597283ad8aa0b331c788e97c4c262d58877074ef` (nixos-26.05) | 開発シェルの周辺ツール。NixOS公式。flake.lockにrevisionとnarHashで固定 |
-| fenix | `9efa138447c5773995d98d9aafa9eba4982aceab` (2026-09-08) | 開発シェルのRust toolchain構成。nix-community org、maintainerは2名 |
+### 直接依存とツールチェーン
 
-CadQueryは13の通常依存を宣言し、OCCT/VTK、数値計算、trame系の推移依存を持つ。Python lock全45件のうちmaturin以外はこのbackend側である。代表的な経路は`cadquery → trame → trame-server → wslink → aiohttp → multidict`で5段ある。coreだけの利用時にCadQueryをimportしないテストを設ける。solver、GUI server、viewer追加依存は導入しない。M3の強度と熱の解析は、Rust coreに実装した有限要素法とマルチグリッドで解き、依存を追加していない。trame等はCadQueryの通常依存として含まれるが、このprojectからserverを起動しない。
+| 対象 | 固定版 | 目的・保守・配布の確認 |
+| --- | --- | --- |
+| Rust | 1.97.1 | Rust 公式リリース（2026-07-16）。公式マニフェストの SHA-256 で各コンポーネントを固定 |
+| PyO3 | 0.29.2 | Python ネイティブバインディング（2026-08-05）。複数コントリビュータによる継続開発 |
+| serde | 1.0.228 | 型付き IR のシリアライズ（2025-09-27）。保守集中リスクに備え境界を JSON スキーマに限定 |
+| serde_json | 1.0.149 | JSON 入出力（2026-01-06）。serde 系と保守体制を共有 |
+| maturin | 1.15.0 | Python 拡張ビルド（2026-08-24）。Trusted Publishing と provenance を確認 |
+| CadQuery | 2.8.0 | ジオメトリバックエンド（2026-06-21）。Trusted Publishing 未使用のためコアから分離した任意バックエンドとして採用 |
+| `actions/checkout` | `v7.0.1` / `3d3c42e5aac5ba805825da76410c181273ba90b1` | GitHub 公式（2026-07-20）。リリースとコミットを照合し `persist-credentials: false` で使用 |
+| nixpkgs | `597283ad8aa0b331c788e97c4c262d58877074ef`（nixos-26.05） | NixOS 公式。`flake.lock` に revision と narHash で固定 |
+| fenix | `9efa138447c5773995d98d9aafa9eba4982aceab`（2026-09-08） | 開発シェルの Rust ツールチェーン構成（nix-community） |
 
-Rustの直接外部依存は3件、推移を含め21件。手動FFIや独自JSON parserはメモリ安全性・検証負担が増すため採用しない。serdeの代替は将来検討可能だが、初期段階では追加実装の複雑化を避ける。
+Python ロック 45 件のうち `maturin` 以外は CadQuery 側の推移依存（OCCT/VTK、数値計算、trame 系など）である。コアのみの利用時に CadQuery をインポートしないテストを設けている。FEM 解析・静的サイト生成・3D ビューアは自作実装とし、外部ソルバや Web フレームワークの依存は追加していない。
 
-## セキュリティ照合
+Rust の直接外部依存は 3 件（推移含め 21 件）である。
 
-- [RustSec: PyO3](https://rustsec.org/packages/pyo3.html)、[RUSTSEC-2026-0176](https://rustsec.org/advisories/RUSTSEC-2026-0176.html)、[RUSTSEC-2026-0177](https://rustsec.org/advisories/RUSTSEC-2026-0177.html)を確認。iteratorの範囲外readとclosureのSync bound欠落は0.29.0で修正されており、採用版は修正後。
-- [NVD CVE-2024-9979](https://nvd.nist.gov/vuln/detail/CVE-2024-9979)と[GitHub Advisory](https://github.com/advisories/GHSA-6jgw-rgmm-7cv6)の弱参照問題は旧版が対象。採用版への該当はOSV照合でも検出されなかった。
-- [CadQuery security](https://github.com/CadQuery/cadquery/security)、[maturin security](https://github.com/PyO3/maturin/security)には公開advisoryの表示がなかった。NVDでmaturin関連として見つかる配布packageの推移依存問題は、製品名だけで採用版への該当と判断しない。maturin v1.15.0のCargo.lockのringは0.17.14。
-- 全lock対象を[OSV API](https://google.github.io/osv.dev/api/)へecosystem/name/version指定で照合した。照合失敗時には成功として扱わず、audit commandを失敗させる。
-- 上記直接依存についてmaintainer侵害・悪意あるpublish・install時情報窃取を検索した範囲では、採用を停止すべき該当報告は確認できなかった。全推移依存の各maintainerアカウントや2FA状態を独立に検証したわけではない。公開情報で確認できない権限情報は推測しない。
+### セキュリティ照合
 
-出典: [Rust 1.97.1](https://blog.rust-lang.org/2026/07/16/Rust-1.97.1/)、[PyO3 contributing](https://pyo3.rs/v0.29.2/contributing.html)、[serde](https://github.com/serde-rs/serde)、[maturin配布情報](https://pypi.org/project/maturin/1.15.0/)、[CadQuery配布情報](https://pypi.org/project/cadquery/2.8.0/)、[checkout releases](https://github.com/actions/checkout/releases/tag/v7.0.1)。
+- PyO3 の [RUSTSEC-2026-0176](https://rustsec.org/advisories/RUSTSEC-2026-0176.html) / [RUSTSEC-2026-0177](https://rustsec.org/advisories/RUSTSEC-2026-0177.html) は 0.29.0 で修正済み、[CVE-2024-9979](https://nvd.nist.gov/vuln/detail/CVE-2024-9979) / [GHSA-6jgw-rgmm-7cv6](https://github.com/advisories/GHSA-6jgw-rgmm-7cv6) は旧版対象であり、採用版には非該当。
+- [CadQuery security](https://github.com/CadQuery/cadquery/security) および [maturin security](https://github.com/PyO3/maturin/security) に該当する公開アドバイザリなし（maturin v1.15.0 の `ring` は 0.17.14）。
+- 全ロック対象を [OSV API](https://google.github.io/osv.dev/api/) で照合し、照合失敗時は audit コマンドを失敗させる。
+- 確認した範囲で直接依存に悪意ある publish やメンテナ侵害の報告は確認されていない（全推移依存のメンテナ権限・2FA 状態まで独立検証したものではない）。
 
-## 固定と実行範囲
+出典: [Rust 1.97.1](https://blog.rust-lang.org/2026/07/16/Rust-1.97.1/)、[PyO3 contributing](https://pyo3.rs/v0.29.2/contributing.html)、[serde](https://github.com/serde-rs/serde)、[maturin](https://pypi.org/project/maturin/1.15.0/)、[CadQuery](https://pypi.org/project/cadquery/2.8.0/)、[actions/checkout v7.0.1](https://github.com/actions/checkout/releases/tag/v7.0.1)。
 
-Pythonは完全版指定・配布hash付きlockとwheel限定installを用い、sdist build hookの自動実行を避ける。Rust crateはCargo.lockのchecksumで固定し、build script/proc macroはコンパイル時に実行される。公式Rust installerはcomponent hashを確認してから実行する。
+### 固定と運用方針
 
-auditはinstall前の調査であり、通常のローカルtestとCI unit testにnetwork依存を持ち込まない。OSVのデータは時間経過で変わるため更新前に再実行する。maturin wheel内部の全Rust依存、OCCT/VTK等の全native依存、runner image、既存Python/uv/OSの全componentをこの66件照合が網羅するものではない。
+- Python は完全版指定・配布ハッシュ付きロックと wheel 限定インストール（`--only-binary :all:`）を用い、sdist のビルドフック実行を防ぐ。
+- Rust は `Cargo.lock` のチェックサムで固定する。
+- 依存更新は事前承認のうえ手動で行い、公開後 7 日未満の版は採用しない。自動更新は有効化しない。
 
-依存更新は手動で承認を得て行う。公開後7日未満の版を通常更新として採用せず、自動更新は有効化しない。既存toolchain、Python、uvはセットアップ前提であり、OS全体のbit-for-bit再現は未対応。
+## M1 開発時の再照合（2026-09-13）
 
-## M1開発時の再照合 (2026-09-13)
+既存の Rust 21 / Python 45 パッケージを変更せず `scripts/audit-dependencies.py` で再照合し、該当アドバイザリ 0 件および cutoff（2026-08-29）適合を確認した。CI の断面図再生成用に `maturin 1.15.0` のみを含む `requirements-figures.lock` を同一条件で作成しており、新規依存は追加していない。
 
-PR #2 の作業時に、既存のRust 21 package / Python 45 distributionを変更せず、`scripts/audit-dependencies.py`でOSVと公開日時を再照合した。全66件に該当advisoryはなく、全版が既存cutoff (2026-08-29) を満たした。あわせて[CadQuery 2.8.0](https://pypi.org/project/cadquery/2.8.0/)・[maturin 1.15.0](https://pypi.org/project/maturin/1.15.0/)の配布情報と、[CadQuery security](https://github.com/CadQuery/cadquery/security)・[maturin security](https://github.com/PyO3/maturin/security)を再確認した。確認した範囲で導入停止に該当する公開情報はなかった。依存数と保守集中の評価は上記の調査を引き継ぐ。全推移依存のmaintainer権限や未知の侵害を保証するものではない。
+## 3D ビューア検査用の追加（2026-10-07）
 
-照合の対象は2026-09-13時点のlockであり、以後`Cargo.lock`と`requirements-dev.lock`は変更していない。`requirements-figures.lock`は、CIのcore検査で図を再生成するためにmaturinだけを持つlockである。`requirements-dev.lock`と同じ`uv pip compile`の条件 (`--exclude-newer 2026-08-29`) で生成し、maturin 1.15.0の配布hashは`requirements-dev.lock`と一致する。新たな依存は加えていない。OSVのデータは時間経過で変わるため、この記録は現在の無該当を示さない。
-
-## 3D viewerの検査 (2026-10-07)
-
-3D viewer自体はJavaScriptのpackageを使わず、自作のWebGL 1と標準のAPIだけで書く。検査のために次の3件を利用者の承認を得て加えた。いずれもnpmのpackageを入れない。cutoffは2026-09-30とした。
+3D ビューア本体は JavaScript パッケージを使わず自作 WebGL 1 で実装している。検査用に以下を導入した（npm パッケージは未使用、cutoff: 2026-09-30）。
 
 | 対象 | 固定版 | 目的・確認 |
-|---|---|---|
-| Node.js | v24.21.0 (LTS、2026-09-08公開) | `node:test`でviewerの純粋な関数を検査する。`scripts/bootstrap-node.sh`がnodejs.orgの公式tarballを取得し、sha256 `fd8e59d5a511510f6a298afb548f18c7d2b1be404d8b4a27d94fbe49f56cb2d6`と照合する。値の出典である`SHASUMS256.txt`は、release key `5BE8A3F6C8A5C01D106C0AD820B1A390B168D356`による署名を検証した |
-| Node.js (Nix) | nixpkgsの`nodejs_24` 24.18.0 | 既存のnixpkgs revisionのまま開発シェルに加えた。2026-07のsecurity releaseより前の版だが、修正対象 (HTTP/2、TLS、DNS、Permission Model等) は`node --test`でローカルのtestを走らせる用途に影響しない。nixpkgsの更新は別に扱う |
-| debian:trixie-slim | `trixie-20260918-slim`、index digest `sha256:a99cfc517144bc59b1978475ec53b46ecabec7e43635402ee5b77cc54cd1b20a` | 撮影用imageの基礎。Docker公式image。2026-09-19公開 |
-| chromium (Debian) | `154.0.8037.57-1~deb13u1` (snapshot.debian.org `debian-security/20260929T215738Z`) | 撮影用imageでviewerを描く。依存packageは`debian/20260930T203251Z`から入る。aptはimage内のDebianの鍵でRelease署名を検証する |
+| --- | --- | --- |
+| Node.js | v24.21.0（LTS、2026-09-08 公開） | `node:test` でビューアの純粋関数をテスト。公式 tarball の SHA-256（`fd8e59d5a511510f6a298afb548f18c7d2b1be404d8b4a27d94fbe49f56cb2d6`）とリリース鍵署名を照合 |
+| Node.js（Nix） | nixpkgs `nodejs_24` 24.18.0 | 既存 nixpkgs revision のまま開発シェルへ追加（ローカル `node --test` 用途のみ） |
+| `debian:trixie-slim` | `trixie-20260918-slim`（`sha256:a99cfc517144bc59b1978475ec53b46ecabec7e43635402ee5b77cc54cd1b20a`） | 撮影用コンテナイメージの基礎（Docker 公式、2026-09-19 公開） |
+| `chromium`（Debian） | `154.0.8037.57-1~deb13u1`（snapshot.debian.org `20260929T215738Z`） | 撮影用イメージ内の描画検証。`docker run --network none` でローカル HTML のみを開く前提で固定 |
 
-- nodejs.orgの配布とrelease経路について、侵害の報告は確認できなかった。v24.21.0より後のsecurity releaseは調査時点でなかった。
-- Debian公式imageの現行tagについて、侵害の報告は確認できなかった。
-- chromiumは、採用版より後の`154.0.8037.92-1~deb13u1` (2026-10-01、cutoffより後) で32件のCVEが修正されている ([OSV](https://osv.dev/list?ecosystem=Debian%3A13&q=chromium))。撮影は`docker run --network none`で行い、自分で書き出したローカルのHTMLだけを開くため、外部のweb contentが入る経路はない。この前提を外す用途 (外部のpageを開く等) に使わない。Debian security trackerのDSA番号は、調査環境から到達できず確認していない。
-- security archiveのReleaseは7日で期限が切れるため、固定した時刻の内容を使うには`Check-Valid-Until: no`が要る。slim imageはCA証明書を持たないため、取得はDebianの既定と同じHTTPで行い、真正性はRelease署名とhashで確かめる。
-- imageの大きさは約1.1 GB、buildは約2分である。CIではmain更新時のintegration jobだけで作る。
+撮影用イメージは約 1.1 GB であり、CI では `main` 更新時の `integration` ジョブのみでビルドする。
 
-出典: [Node.js releases](https://nodejs.org/dist/index.json)、[v24.21.0 SHASUMS256.txt](https://nodejs.org/dist/v24.21.0/SHASUMS256.txt)、[Node.js release keys](https://github.com/nodejs/node#release-keys)、[Node.js vulnerability feed](https://nodejs.org/en/feed/vulnerability.xml)、[debian tags](https://hub.docker.com/_/debian/tags)、[snapshot.debian.org chromium](https://snapshot.debian.org/package/chromium/)。
+出典: [Node.js releases](https://nodejs.org/dist/index.json)、[v24.21.0 SHASUMS256.txt](https://nodejs.org/dist/v24.21.0/SHASUMS256.txt)、[debian tags](https://hub.docker.com/_/debian/tags)、[snapshot.debian.org chromium](https://snapshot.debian.org/package/chromium/)。
+
+## GitHub Pages 公開ワークフローの追加（2026-12-28）
+
+ドキュメントサイトとオンライン 3D デモの公開（`.github/workflows/pages.yml`）にあたり、静的サイト生成は Python 標準ライブラリのみで実装してパッケージ依存を増やさず、デプロイ用の GitHub 公式アクション 3 件のみを追加した（cutoff: 2026-12-21、すべて公開後 7 日以上経過、コミット SHA で完全固定）。
+
+| 対象 | 固定版 / コミット SHA | 公開日 | 目的 |
+| --- | --- | --- | --- |
+| `actions/configure-pages` | `v6.0.0` / `45bfe0192ca1faeb007ade9deae92b16b8254a0d` | 2026-03-25 | GitHub Pages ビルド環境の設定 |
+| `actions/upload-pages-artifact` | `v5.0.1` / `184611a949513b20f61dfa428290541c8711cfdf` | 2026-12-17 | 生成した静的サイト（`.work/site`）のアーティファクト化 |
+| `actions/deploy-pages` | `v5.0.1` / `368f82528645a54fb793d4d04e342629a3f51346` | 2026-09-01 | GitHub Pages へのデプロイ |
