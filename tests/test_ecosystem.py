@@ -26,14 +26,15 @@ class LinterAndSchemaTests(unittest.TestCase):
         marker = Path(typedsolid.__file__).resolve().parent / "py.typed"
         self.assertTrue(marker.is_file())
 
-    def test_json_schema_covers_ir_v16_chamfer_and_rotation(self):
+    def test_json_schema_covers_ir_v17_chamfer_rotation_and_hook_features(self):
         schema = ir_json_schema()
         self.assertEqual(schema["$schema"], "https://json-schema.org/draft/2020-12/schema")
-        self.assertEqual(schema["properties"]["schema_version"]["maximum"], 16)
+        self.assertEqual(schema["properties"]["schema_version"]["maximum"], 17)
         self.assertFalse(schema["additionalProperties"])
         defs = schema["$defs"]
         self.assertIn("ChamferShape", defs)
         self.assertIn("Rotation", defs)
+        self.assertIn("hook_features", defs["SnapFit"]["properties"])
         self.assertIn("ModalCase", defs)
         self.assertIn("StabilityCase", defs)
         self.assertIn("Joint", defs)

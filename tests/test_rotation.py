@@ -51,7 +51,7 @@ class RotationTests(unittest.TestCase):
         tilted = tilt_feature(plate(), "x", 35.0, pivot=(0.0, 0.0, 1.0))
         model = Model((Part("p", (tilted,)),), policy=POLICY)
         data = json.loads(model.to_json())
-        self.assertEqual(data["schema_version"], 16)
+        self.assertEqual(data["schema_version"], 17)
         self.assertEqual(data["parts"][0]["features"][0]["rotation"], {"axis": "x", "angle_deg": 35.0, "pivot": [0.0, 0.0, 1.0]})
         self.assertEqual(Model.from_json(model.to_json()).parts[0].features, (tilted,))
         # 回転を持たないfeatureのJSONには rotation が現れない。
@@ -62,7 +62,7 @@ class RotationTests(unittest.TestCase):
         data = json.loads(Model((Part("p", (plate(),)),), policy=POLICY).to_json())
         data["schema_version"] = 15
         upgraded = json.loads(_native.normalize_model(json.dumps(data)))
-        self.assertEqual(upgraded["schema_version"], 16)
+        self.assertEqual(upgraded["schema_version"], 17)
         data["parts"][0]["features"][0]["rotation"] = {"axis": "z", "angle_deg": 10.0, "pivot": [0.0, 0.0, 0.0]}
         with self.assertRaisesRegex(ValueError, "rotation"):
             _native.normalize_model(json.dumps(data))

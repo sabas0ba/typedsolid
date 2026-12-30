@@ -37,18 +37,18 @@ JSON を FFI および保存境界とし、Python スクリプトの文字列評
 
 部品カタログは IR を組み立てるための寸法データであり、検証には関与しない。カタログが返す `Keepout` や `Feature` は手書きのものと区別されず、同じ Rust コアで検証される。登録値は公式資料が寸法線として与える数値に限り、記載のない項目は `None` として利用者に指定を求める。詳細は [部品カタログ](catalog.md) を参照する。
 
-## IR v16
+## IR v17
 
 ### 座標系と基本構造
 
 - 長さの単位は mm。座標は右手系で全 `Part` 共通とし、`+Z` を上方とする。
 - IR は単一の組立座標系で表す。Python API の `Placement`（立方体回転群 $SO(3, \mathbb{Z})$ の 24 姿勢 + 並進）、鏡映反転、配列複製が整数行列演算により丸め誤差なく IR 座標へ展開する。プリミティブ自体は軸平行に限り、任意角の配置は `Feature` の `rotation` で表す。
-- `Model` は `schema_version=16` のほか、`parts`、`keepouts`、`sweeps`、`assembly`、`fasteners`、`materials`、`snap_fits`、`connectors`、`joints`、`strap_holes`、`tolerances`、`analyses`、`policy` を持つ。`analyses` などの任意項目は空であれば出力を省略する。Python 側では `Model.from_json` で旧版を含む JSON から正規化済みの `Model` を復元できる。
+- `Model` は `schema_version=17` のほか、`parts`、`keepouts`、`sweeps`、`assembly`、`fasteners`、`materials`、`snap_fits`、`connectors`、`joints`、`strap_holes`、`tolerances`、`analyses`、`policy` を持つ。`analyses` などの任意項目は空であれば出力を省略する。Python 側では `Model.from_json` で旧版を含む JSON から正規化済みの `Model` を復元できる。
 - `Part` は単独の製造部品を表す。`Feature` の ID は `Part` 内で一意とし、`Part` ID と `Keepout` ID は各名前空間内で一意とする。
 - `Part` は製造案 `manufacturing`（1〜16 件）と、採用する案の ID `adopted` を持つ。IR の座標は組立状態の姿勢であり、製造時の姿勢は製造案側で持つ。
 - `Feature` は `shape`、`role`、`operation` と任意の `rotation` を持つ。`role` は `base` / `wall` / `mount` / `rib` / `generic` のいずれかだが、ロールだけで強度を保証しない。
 - `rotation` は `pivot` を通り `axis` に平行な直線まわりに、右手系で `angle_deg`（-360〜360）回す回転である。`shape` を軸平行に記述したうえで全体を回す。点の包含は逆回転した点を `shape` で判定し、部品の外接直方体は回した 8 頂点から求める。Python API の `tilt_feature` は同じ軸の回転を 1 つに合成し、異なる軸の回転は 1 つの軸平行な直線まわりの回転にならないため拒否する。`Placement`、直角回転、鏡映は `rotation` の軸・角度・pivot も同じ行列で移す。
-- `rotation` を持つフィーチャは、スナップフィットの `beam`・`hook` とコネクタの `opening` には使えない。これらは直方体の面を前提とするためである。確保領域と掃引の形状は回転を持たない。
+- `rotation` を持つフィーチャは、スナップフィットの `beam`・`hook` とコネクタの `opening` には使えない（`hook_features` には使える）。これらは直方体の面を前提とするためである。確保領域と掃引の形状は回転を持たない。
 - Boolean 演算の意味は「すべての `add` の和集合から、すべての `cut` の和集合を引く」であり、記述順依存の逐次 CSG ではない。`cut` は生成用であり、最小プリミティブ寸法ルールの対象外とする。
 - ID は小文字 ASCII 英字で始まり、小文字英数字とアンダースコアのみ、64 文字以内とする。パストラバーサル文字列と Windows 予約名は拒否する。
 
@@ -75,7 +75,7 @@ JSON を FFI および保存境界とし、Python スクリプトの文字列評
 
 - **`Fastener`**: ネジ 1 本の固定を表す。`clamp` 部品を `base` 部品へ `direction`（頭から先端）向きに締める。`center`、`seat_mm`（頭の座面）、`joint_mm`（clamp と base の境目）、`screw`（長さ・外径・頭径）、`through_mm`（貫通穴径）、`anchor`（`self_tapping` の下穴径 `pilot_mm`、または境目と面一に埋める `insert` の `hole_mm`・`length_mm`）、要求値 `min_engagement_mm`・`min_boss_wall_mm` を持つ。既定値はなく利用者が規格表や実測から与える。Rust コアは「外径 ≤ 貫通穴径 < 頭径」「下穴径 < 外径（セルフタップ）」「インサート下穴径 > 外径」「座面から境目が締め込み方向にあること」を検証する。`clamp` が空の場合は基板などモデル外の部材を締めることを表し、座面と境目は一致してよい。
 - **`Material`**: `id`、`name`、`source`（出典）と、曲げ許容ひずみ `allowable_strain`（0〜1）、および任意の解析用定数（等方性弾性 `elastic`、`allowable_stress_mpa`、`interlayer_allowable_stress_mpa`、`thermal_conductivity_w_per_mk`、`density_kg_per_m3`、`thermal_expansion_per_k`）を持つ。既定値はなく、解析ケースが参照する材料にのみ該当定数が必須となる。印刷機や設計値（Python の `Printer` / `Profile`）は IR に含めず、`Policy` や製造案・隙間を生成する入力にとどめる。
-- **`SnapFit`**: 矩形断面の片持ち梁によるスナップフィットを表す。`part` 内の 2 つの `add` 直方体（`beam` と `hook`）、`length_direction`、`deflection`、`deflection_mm`、相手部品 `mate`、外す分解手順 `step` を持つ。梁寸法は直方体から求める。Rust コアは、材料に `allowable_strain` があること、`beam` と `hook` が異なる `add` 直方体であること、たわみ方向が長さ方向に垂直であること、フックが梁に接し根元から離れていること、`step` が `part` と `mate` の一方だけを動かし両者が未分解であることを検証する。
+- **`SnapFit`**: 矩形断面の片持ち梁によるスナップフィットを表す。`part` 内の 2 つの `add` 直方体（`beam` と `hook`）、フックと一緒にたわむ `add` フィーチャ `hook_features`（任意、16 件まで）、`length_direction`、`deflection`、`deflection_mm`、相手部品 `mate`、外す分解手順 `step` を持つ。梁寸法は直方体から求める。Rust コアは、材料に `allowable_strain` があること、`beam` と `hook` が異なる `add` 直方体であること、たわみ方向が長さ方向に垂直であること、フックが梁に接し根元から離れていること、`hook_features` が梁・フック以外の `add` フィーチャでフックの直方体に接し、他のスナップフィットと共有されないこと、`step` が `part` と `mate` の一方だけを動かし両者が未分解であることを検証する。
 - **`Connector`**: 筐体壁のコネクタ開口を表す。`part` の `cut` 直方体 `opening`、プラグを抜く `sweep`（直方体）、プラグ断面 `plug_mm`、各辺の `clearance_mm`、出典 `source`（`kind`: `datasheet` / `measured` / `other`、`reference`: 1〜500 文字）を持つ。プラグ寸法に既定値はない。
 - **`Policy`**: `min_feature_mm`、`mesh_volume_tolerance`、`required` のほか、最終形状検査の `voxel_mm` と `min_neck_mm` を持つ。いずれも製造法に依存しない値である。肉厚・積層方向・オーバーハング・ブリッジは製造案側で指定する。
 
@@ -91,7 +91,7 @@ JSON を FFI および保存境界とし、Python スクリプトの文字列評
 
 ### 旧版からの昇格
 
-`schema_version` が 1〜15 の JSON は、読み込み時に順に昇格して v16 へ変換する。出力は常に v16 である。各版に存在しないフィールドが旧版 JSON に現れた場合は入力を拒否する。
+`schema_version` が 1〜16 の JSON は、読み込み時に順に昇格して v17 へ変換する。出力は常に v17 である。各版に存在しないフィールドが旧版 JSON に現れた場合は入力を拒否する。
 
 | 昇格 | 変換内容 |
 | --- | --- |
@@ -110,6 +110,7 @@ JSON を FFI および保存境界とし、Python スクリプトの文字列評
 | v13 → v14 | `fillet` なしとしてそのまま受理 |
 | v14 → v15 | `chamfer` なしとしてそのまま受理 |
 | v15 → v16 | `rotation` なしとしてそのまま受理 |
+| v16 → v17 | `hook_features` なしとしてそのまま受理 |
 
 Python API の `Keepout(access=...)` は、`to_json` 時に `Sweep` へ展開する省略形として維持している。
 
@@ -324,11 +325,13 @@ DOM・WebGL 非依存の処理は `viewer_core.js` に分離して `tests/js/` �
 | --- | --- |
 | `strain` | 片持ち梁の根元ひずみ $\varepsilon = \frac{3 t y}{2 L^2}$ が材料の `allowable_strain` 以下であること（$t$: たわみ方向の厚み、$y$: `deflection_mm`、$L$: 根元からフック根元側端までの長さ） |
 | `layer` | 梁の長さ方向と採用製造案の積層方向のなす角が 45° 以上であること（非積層製造法は対象外 `pass`） |
-| `beam` | 梁とフックの直方体が部品の最終形状の材料で埋まっていること |
+| `beam` | 梁とフックの直方体が部品の最終形状の材料で埋まっていること（`hook_features` は対象外） |
 | `deflection_space` | 外す手順の直前状態で、梁とフックを `deflection_mm` たわませた掃引が、自部品の他部位・他部品・残存キープアウトに干渉しないこと |
 | `retention` | たわませないフックと `mate` の相対運動が外す手順の経路上で干渉すること（保持が成立していること） |
 
 ひずみは先端荷重の一様矩形断面片持ち梁の式から求め、荷重点をフック根元側に置いて保守側に評価する。根元の応力集中、テーパ梁、大変形は扱わない。
+
+`hook_features` はフックの直方体と合わせてフックとして扱い、`deflection_space`、`retention`、取り外し経路の検査でフックと一緒に動かす。差し込み側の斜面や、造形で下を向く面を 45° にする面取りに使う。$L$ と $t$ は `beam` と `hook` の直方体だけから求める。
 
 取り外し経路の検査（`disassembly_path` / `disassembly_separation`）では、外す手順の間だけフックを `deflection_mm` 平行移動し、梁を同量掃引した包絡を部品に加えて干渉を評価する。分解手順に `fit_clearance_mm` を設定する場合、フック張り出しにクリアランス分を加えた `deflection_mm` を与えるか、その手順の `fit_clearance_mm` を 0 にする。
 

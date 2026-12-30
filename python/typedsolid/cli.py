@@ -498,7 +498,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_ins = sub.add_parser("inspect", help="CadQueryを使わずに部品寸法・feature構成または正規化IR JSONを表示する")
     p_ins.add_argument("target", help="model.json または path/to/file.py[:factory] または module[:factory]")
-    p_ins.add_argument("--ir", action="store_true", help="正規化済みのIR v16 JSON全文を出力する")
+    p_ins.add_argument("--ir", action="store_true", help="正規化済みのIR v17 JSON全文を出力する")
     p_ins.add_argument("--json", action="store_true", help="構造要約をJSONで出力する")
     p_ins.set_defaults(handler=_cmd_inspect)
 
@@ -509,7 +509,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ori.add_argument("--json", action="store_true", help="結果をJSONで出力する")
     p_ori.set_defaults(handler=_cmd_orient)
 
-    p_sch = sub.add_parser("schema", help="IR v16のJSON Schema (Draft 2020-12) を出力する (CadQuery不要)")
+    p_sch = sub.add_parser("schema", help="IR v17のJSON Schema (Draft 2020-12) を出力する (CadQuery不要)")
     p_sch.add_argument("-o", "--output", type=Path, help="出力先ファイル (省略時は標準出力)")
     p_sch.set_defaults(handler=_cmd_schema)
 

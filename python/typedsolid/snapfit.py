@@ -35,13 +35,19 @@ def snap_fit(
     hook_mm: float,
     hook_length_mm: float,
     deflection_mm: float | None = None,
+    hook_features: tuple[Feature, ...] = (),
 ) -> SnapFitFixing:
     """梁の根元の面の中心をrootとし、length_directionへlength_mm伸びる梁とフックを作る。
 
     thickness_mmはたわむ向きの厚み、width_mmはそれに垂直な幅である。フックは先端から
     hook_length_mmの範囲で、deflectionと反対の側へhook_mm張り出す。deflection_mmを
     省くとhook_mmとする。はめ合い隙間を要求する分解stepでは、その分を加えて与える。
+    hook_featuresはフックと一緒にたわむ斜面や面取りのadd featureで、featuresへ加え、
+    snapのhook_featuresに並べる。フックの直方体に接していなければRust coreが拒否する。
     """
+    for extra in hook_features:
+        if extra.operation != "add":
+            raise ValueError(f"{id}: hook feature {extra.id} must be an add feature")
     along = AXES.index(length_direction[-1])
     across = AXES.index(deflection[-1])
     if along == across:
@@ -68,11 +74,12 @@ def snap_fit(
     features = (
         Feature(f"{id}_beam", Box(tuple(beam_low), tuple(beam_high)), "mount"),  # type: ignore[arg-type]
         Feature(f"{id}_hook", Box(tuple(hook_low), tuple(hook_high)), "mount"),  # type: ignore[arg-type]
+        *hook_features,
     )
     snap = SnapFit(
         id=id, part=part, beam=f"{id}_beam", hook=f"{id}_hook",
         length_direction=length_direction, deflection=deflection,
         deflection_mm=hook_mm if deflection_mm is None else deflection_mm,
-        mate=mate, step=step,
+        mate=mate, step=step, hook_features=tuple(f.id for f in hook_features),
     )
     return SnapFitFixing(features, snap)

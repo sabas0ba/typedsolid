@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// 本buildが生成するschema。読み込みは旧版からの昇格も受理する。
-pub const SCHEMA_VERSION: u32 = 16;
+pub const SCHEMA_VERSION: u32 = 17;
 
 /// 座標の絶対値上限。単位はmm。
 const COORDINATE_LIMIT_MM: f64 = 1e6;
@@ -37,6 +37,7 @@ const MAX_FASTENERS: usize = 1000;
 const MAX_MATERIALS: usize = 100;
 /// snap fitの上限。
 const MAX_SNAP_FITS: usize = 1000;
+const MAX_HOOK_FEATURES: usize = 16;
 /// 1部品が持てる製造案の数。
 const MAX_PLANS: usize = 16;
 /// コネクタ開口の上限。
@@ -1510,6 +1511,10 @@ impl ManufacturingPlan {
 /// `beam`と`hook`は`part`のadd boxのfeatureである。`length_direction`は梁の根元から
 /// 先端への向き、`deflection`は外すときにフックが動く向きで、`deflection_mm`だけ
 /// たわませると外れる。`step`は`part`か`mate`の一方を動かし、この結合を外す分解stepである。
+///
+/// `hook_features`は、フックの直方体に接し、フックと一緒にたわむ`part`のadd featureである。
+/// 差し込み側の斜面や、造形で下を向く面を45°にする面取りに使う。梁の寸法とひずみは
+/// `beam`と`hook`の直方体だけから求める。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnapFit {
@@ -1517,6 +1522,8 @@ pub struct SnapFit {
     pub part: String,
     pub beam: String,
     pub hook: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hook_features: Vec<String>,
     pub length_direction: Direction,
     pub deflection: Direction,
     pub deflection_mm: f64,
@@ -1566,6 +1573,46 @@ impl SnapFit {
         })
     }
 
+    /// `hook_features`はフックの直方体に接する、梁とフック以外のadd featureで、重複しない。
+    fn validate_hook_features(&self, part: &Part) -> Result<(), String> {
+        let id = &self.id;
+        if self.hook_features.len() > MAX_HOOK_FEATURES {
+            return Err(format!(
+                "snap fit {id}: at most {MAX_HOOK_FEATURES} hook features are supported"
+            ));
+        }
+        let Some((hook_min, hook_max)) = box_bounds(part, &self.hook) else {
+            return Ok(());
+        };
+        let mut seen = BTreeSet::new();
+        for feature_id in &self.hook_features {
+            if feature_id == &self.beam || feature_id == &self.hook || !seen.insert(feature_id) {
+                return Err(format!(
+                    "snap fit {id}: hook feature {feature_id} repeats the beam, the hook or another hook feature"
+                ));
+            }
+            let feature = part
+                .features
+                .iter()
+                .find(|f| &f.id == feature_id && f.operation == Operation::Add)
+                .ok_or_else(|| {
+                    format!(
+                        "snap fit {id}: hook feature {feature_id} is not an add feature of part {}",
+                        self.part
+                    )
+                })?;
+            let (low, high) = feature.aabb();
+            let touches =
+                (0..3).all(|i| low[i] <= hook_max[i] + 1e-9 && high[i] >= hook_min[i] - 1e-9);
+            if !touches {
+                return Err(format!(
+                    "snap fit {id}: hook feature {feature_id} does not touch the hook"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// 先端荷重を受ける一様矩形断面の片持ち梁の根元表面ひずみ。
     ///
     /// たわみ δ = F·L³/(3·E·I) と曲げ応力 σ = F·L·(t/2)/I から ε = σ/E = 3·t·δ/(2·L²)。
@@ -1607,6 +1654,7 @@ impl SnapFit {
                 "snap fit {id}: deflection must be perpendicular to the length"
             ));
         }
+        self.validate_hook_features(part)?;
         positive_length(
             self.deflection_mm,
             "deflection_mm",
@@ -2703,6 +2751,23 @@ fn upgrade_v14(value: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
+/// schema v16のJSONをv17へ変換する。v16はsnap fitの`hook_features`を持たないため、そのまま
+/// 受理し、v16の入力に`hook_features`が現れた場合は拒否する。
+fn upgrade_v16(value: &mut Value) -> Result<(), String> {
+    let root = value.as_object_mut().ok_or("model must be a JSON object")?;
+    let extended = root
+        .get("snap_fits")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|snap| snap.get("hook_features").is_some());
+    if extended {
+        return Err("schema_version 16 does not define snap fit hook_features".into());
+    }
+    root.insert("schema_version".into(), json!(17));
+    Ok(())
+}
+
 /// schema v15のJSONをv16へ変換する。v15はfeatureの回転を持たないため、そのまま受理し、
 /// v15の入力に`rotation`を持つfeatureが現れた場合は拒否する。
 fn upgrade_v15(value: &mut Value) -> Result<(), String> {
@@ -2791,6 +2856,7 @@ impl Model {
             upgrade_v13,
             upgrade_v14,
             upgrade_v15,
+            upgrade_v16,
         ];
         match value.get("schema_version").and_then(Value::as_u64) {
             Some(version) if (1..=u64::from(SCHEMA_VERSION)).contains(&version) => {
@@ -2975,11 +3041,21 @@ impl Model {
         }
         let parts: BTreeMap<&String, &Part> = self.parts.iter().map(|p| (&p.id, p)).collect();
         let mut snap_ids = BTreeSet::new();
+        let mut moving_features = BTreeSet::new();
         for snap in &self.snap_fits {
             if !identifier(&snap.id) || !snap_ids.insert(&snap.id) {
                 return Err(format!("invalid or duplicate snap fit id: {}", snap.id));
             }
             snap.validate(&parts, &materials, &self.assembly.steps)?;
+            // フックと一緒にたわむfeatureは、1つのsnap fitにだけ属する。
+            for feature_id in snap.hook_features.iter().chain([&snap.hook]) {
+                if !moving_features.insert((&snap.part, feature_id)) {
+                    return Err(format!(
+                        "snap fit {}: feature {feature_id} already moves with another hook",
+                        snap.id
+                    ));
+                }
+            }
         }
         if self.connectors.len() > MAX_CONNECTORS {
             return Err(format!("at most {MAX_CONNECTORS} connectors are supported"));
@@ -5467,6 +5543,7 @@ mod tests {
             part: "lid".into(),
             beam: "beam".into(),
             hook: "hook".into(),
+            hook_features: Vec::new(),
             length_direction: Direction::PlusZ,
             deflection: Direction::PlusX,
             deflection_mm: 1.0,
@@ -6276,6 +6353,87 @@ mod tests {
                 .unwrap_err()
                 .contains("rotation")
         );
+    }
+
+    #[test]
+    fn schema_16_cannot_contain_hook_features() {
+        let mut v16 = serde_json::to_value(with_snap()).unwrap();
+        v16["schema_version"] = 16.into();
+        assert_eq!(
+            Model::from_json(&v16.to_string()).unwrap().schema_version,
+            SCHEMA_VERSION
+        );
+        v16["snap_fits"][0]["hook_features"] = json!(["ramp"]);
+        assert!(
+            Model::from_json(&v16.to_string())
+                .unwrap_err()
+                .contains("hook_features")
+        );
+    }
+
+    fn with_hook_ramp() -> Model {
+        let mut m = with_snap();
+        // フックの上端に接し、フックと一緒にたわむ面取り。回した形状も使える。
+        let mut ramp = add_box("ramp", [9.2, 4., 13.2], [9.8, 6., 13.8]);
+        ramp.rotation = tilted(Axis::Y, 45.0, [9.5, 5., 14.]);
+        m.parts[1].features.push(ramp);
+        m.snap_fits[0].hook_features = vec!["ramp".into()];
+        m
+    }
+
+    #[test]
+    fn hook_features_are_validated() {
+        assert!(with_hook_ramp().validate().is_ok());
+        type Edit = fn(&mut Model);
+        let cases: Vec<(&str, Edit)> = vec![
+            ("unknown feature", |m| {
+                m.snap_fits[0].hook_features = vec!["ghost".into()]
+            }),
+            ("cut feature", |m| {
+                m.parts[1].features[3].operation = Operation::Cut
+            }),
+            ("the beam", |m| {
+                m.snap_fits[0].hook_features = vec!["beam".into()]
+            }),
+            ("the hook", |m| {
+                m.snap_fits[0].hook_features = vec!["hook".into()]
+            }),
+            ("repeated", |m| {
+                m.snap_fits[0].hook_features = vec!["ramp".into(), "ramp".into()]
+            }),
+            ("apart from the hook", |m| {
+                m.parts[1].features[3] = add_box("ramp", [5., 4., 12.], [6., 6., 14.])
+            }),
+            ("too many", |m| {
+                m.snap_fits[0].hook_features = (0..=MAX_HOOK_FEATURES)
+                    .map(|i| format!("ramp{i}"))
+                    .collect()
+            }),
+            ("shared by two snap fits", |m| {
+                let mut other = m.snap_fits[0].clone();
+                other.id = "clip2".into();
+                other.hook = "ramp".into();
+                other.hook_features = Vec::new();
+                m.snap_fits.push(other)
+            }),
+        ];
+        for (name, edit) in cases {
+            let mut m = with_hook_ramp();
+            edit(&mut m);
+            assert!(m.validate().is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn hook_features_leave_the_beam_geometry() {
+        let plain = with_snap();
+        let ramped = with_hook_ramp();
+        let a = plain.snap_fits[0].geometry(&plain.parts[1]).unwrap();
+        let b = ramped.snap_fits[0].geometry(&ramped.parts[1]).unwrap();
+        assert_eq!(a.arm_mm, b.arm_mm);
+        assert_eq!(a.thickness_mm, b.thickness_mm);
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(json["snap_fits"][0].get("hook_features").is_none());
     }
 
     #[test]
