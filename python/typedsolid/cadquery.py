@@ -177,6 +177,49 @@ def _solid(shape: dict) -> cq.Shape:
     )
 
 
+def _rotation_matrix(rotation: dict) -> list[list[float]]:
+    """回す前の座標から回した後の座標への回転行列。Rust coreの`Rotation::matrix`と同じ式とする。"""
+    angle = math.radians(rotation["angle_deg"])
+    c, s = math.cos(angle), math.sin(angle)
+    if rotation["axis"] == "x":
+        return [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]
+    if rotation["axis"] == "y":
+        return [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
+    return [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+
+
+def _rotated_point(rotation: dict, point: Sequence[float]) -> list[float]:
+    matrix, pivot = _rotation_matrix(rotation), rotation["pivot"]
+    local = [point[i] - pivot[i] for i in range(3)]
+    return [pivot[r] + sum(matrix[r][c] * local[c] for c in range(3)) for r in range(3)]
+
+
+def _feature_aabb(feature: dict) -> tuple[list[float], list[float]]:
+    """置いた形状の軸平行境界box。回した形状では、回す前のAABBの8頂点を回した外接boxとする。"""
+    low, high = _aabb(feature["shape"])
+    rotation = feature.get("rotation")
+    if rotation is None:
+        return low, high
+    corners = [
+        _rotated_point(rotation, [high[i] if corner >> i & 1 else low[i] for i in range(3)])
+        for corner in range(8)
+    ]
+    return (
+        [min(point[i] for point in corners) for i in range(3)],
+        [max(point[i] for point in corners) for i in range(3)],
+    )
+
+
+def _feature_solid(feature: dict) -> cq.Shape:
+    """置いた形状の立体。回した形状は、回す前の立体をpivotを通る軸まわりに回す。"""
+    solid = _solid(feature["shape"])
+    rotation = feature.get("rotation")
+    if rotation is None:
+        return solid
+    pivot = cq.Vector(*rotation["pivot"])
+    return solid.rotate(pivot, pivot + _vector(AXES.index(rotation["axis"]), 1.0), rotation["angle_deg"])
+
+
 def _box_solid(bounds: tuple[list[float], list[float]]) -> cq.Solid:
     low, high = bounds
     return _solid({"kind": "box", "min": low, "max": high})
@@ -204,22 +247,54 @@ def _prism(face: cq.Face, vector: cq.Vector) -> list[cq.Solid]:
     return cq.Shape.cast(maker.Shape()).Solids()
 
 
-def _split_coordinates(features: list[dict], axis: int, offset: list[float]) -> list[float]:
-    """axisに垂直な分割平面の位置。axisと異なる軸を持つ円柱ごとに、その中心を通す。"""
-    coordinates = set()
+SplitPlane = tuple[list[float], list[float]]
+
+
+def _split_planes(features: list[dict], axis: int, offset: list[float]) -> list[SplitPlane]:
+    """axis方向の掃引の前に面を分ける平面 (通る点と法線)。円筒面ごとに、その軸を含み、移動方向の
+    軸に垂直な成分を法線とする平面を通す。分けた各半面では法線と移動方向の内積の符号が変わらない。
+    軸平行の円柱では、axisと異なる軸を持つものの中心を通るaxisに垂直な平面となる。回した円柱と
+    丸みの円筒面も同じ規則で分ける。"""
+    planes: list[SplitPlane] = []
+    seen = set()
+    motion = [0.0, 0.0, 0.0]
+    motion[axis] = 1.0
     for feature in features:
         shape = feature["shape"]
-        if shape["kind"] != "cylinder":
+        rotation = feature.get("rotation")
+        if shape["kind"] == "cylinder":
+            center = shape["center"]
+        elif shape["kind"] == "fillet" and rotation is not None:
+            # 軸平行の丸みの円筒面は90°の弧で、軸平行の移動に対して法線の向きが変わらない。
+            center = [_fillet_far(shape, slot) for slot in range(2)]
+        else:
             continue
         cylinder_axis = AXES.index(shape["axis"])
-        if cylinder_axis == axis:
+        point = [0.0, 0.0, 0.0]
+        point[cylinder_axis] = shape["span"][0]
+        for slot, index in enumerate(_perpendicular(cylinder_axis)):
+            point[index] = center[slot]
+        direction = [0.0, 0.0, 0.0]
+        direction[cylinder_axis] = 1.0
+        if rotation is not None:
+            point = _rotated_point(rotation, point)
+            matrix = _rotation_matrix(rotation)
+            direction = [matrix[r][cylinder_axis] for r in range(3)]
+        along = sum(motion[i] * direction[i] for i in range(3))
+        normal = [motion[i] - along * direction[i] for i in range(3)]
+        length = math.sqrt(sum(value * value for value in normal))
+        if length <= PARALLEL_TOLERANCE:
             continue
-        slot = _perpendicular(cylinder_axis).index(axis)
-        coordinates.add(shape["center"][slot] + offset[axis])
-    return sorted(coordinates)
+        normal = [value / length for value in normal]
+        point = [point[i] + offset[i] for i in range(3)]
+        key = tuple(round(value, 9) for value in normal + [sum(normal[i] * point[i] for i in range(3))])
+        if key not in seen:
+            seen.add(key)
+            planes.append((point, normal))
+    return planes
 
 
-def _swept(shape: cq.Shape, axis: int, distance: float, coordinates: list[float]) -> cq.Shape:
+def _swept(shape: cq.Shape, axis: int, distance: float, split: list[SplitPlane]) -> cq.Shape:
     """shapeを軸方向にdistanceだけ掃引した立体。
 
     OCCTはsolidのprismを扱わない。掃引体積は、元の形状、終点の形状、移動方向と
@@ -232,10 +307,13 @@ def _swept(shape: cq.Shape, axis: int, distance: float, coordinates: list[float]
     bounds = shape.BoundingBox()
     size = 2.0 * bounds.DiagonalLength + 10.0
     planes = []
-    for coordinate in coordinates:
-        base = [bounds.center.x, bounds.center.y, bounds.center.z]
-        base[axis] = coordinate
-        planes.append(cq.Face.makePlane(size, size, basePnt=cq.Vector(*base), dir=_vector(axis, 1.0)))
+    centre = [bounds.center.x, bounds.center.y, bounds.center.z]
+    for point, normal in split:
+        # 外接boxの中心を平面へ射影した点を中心に置く。平面が外接boxと交わるなら、形状は
+        # その点から対角長以内にあり、辺長2·対角長+10の平面に収まる。
+        height = sum((centre[i] - point[i]) * normal[i] for i in range(3))
+        base = [centre[i] - height * normal[i] for i in range(3)]
+        planes.append(cq.Face.makePlane(size, size, basePnt=cq.Vector(*base), dir=cq.Vector(*normal)))
     pieces = shape.split(*planes) if planes else shape
     threshold = PARALLEL_TOLERANCE * abs(distance)
     solids = [shape.translate(vector)]
@@ -260,7 +338,7 @@ def _laterally_expanded(
         shifted[lateral] -= clearance
         shape = _swept(
             shape.translate(_vector(lateral, -clearance)), lateral, 2.0 * clearance,
-            _split_coordinates(features, lateral, shifted),
+            _split_planes(features, lateral, shifted),
         )
     return shape
 
@@ -270,7 +348,7 @@ def _add_bounds(
 ) -> tuple[list[float], list[float]] | None:
     """部品の付加形状とkeepoutの箱を合わせたAABBをoffsetだけ動かしたもの。"""
     boxes = [
-        _aabb(feature["shape"])
+        _feature_aabb(feature)
         for part in parts
         for feature in part["features"]
         if feature["operation"] == "add"
@@ -328,13 +406,13 @@ def _snap_shapes(data: dict, shapes: dict[str, cq.Shape]) -> list[_Snap]:
         features = parts[snap["part"]]["features"]
         by_id = {feature["id"]: feature for feature in features}
         shape = shapes[snap["part"]]
-        hook = shape.intersect(_solid(by_id[snap["hook"]]["shape"]))
-        beam = shape.intersect(_solid(by_id[snap["beam"]]["shape"]))
+        hook = shape.intersect(_feature_solid(by_id[snap["hook"]]))
+        beam = shape.intersect(_feature_solid(by_id[snap["beam"]]))
         others = [f for f in features if f["id"] not in (snap["beam"], snap["hook"])]
         rest = _shape_of(others) if any(f["operation"] == "add" for f in others) else None
         axis = AXES.index(snap["deflection"][-1])
         signed = snap["deflection_mm"] if snap["deflection"].startswith("plus") else -snap["deflection_mm"]
-        envelope = _swept(beam, axis, signed, _split_coordinates(features, axis, [0.0, 0.0, 0.0]))
+        envelope = _swept(beam, axis, signed, _split_planes(features, axis, [0.0, 0.0, 0.0]))
         result.append(_Snap(snap, hook, beam, rest, hook.translate(_vector(axis, signed)), envelope))
     return result
 
@@ -395,7 +473,7 @@ def _disassembly_checks(
             signed = distance if direction.startswith("plus") else -distance
             start = moving_shape.translate(cq.Vector(*offset))
             expanded = _laterally_expanded(start, axis, clearance, features, offset)
-            region = _swept(expanded, axis, signed, _split_coordinates(features, axis, offset))
+            region = _swept(expanded, axis, signed, _split_planes(features, axis, offset))
             offset[axis] += signed
             return {name: _intersection(region, obstacle) for name, obstacle in obstacles.items()}
 
@@ -454,7 +532,7 @@ def _retention_check(
     for direction, distance in segments:
         axis = AXES.index(direction[-1])
         signed = distance if direction.startswith("plus") else -distance
-        region = _swept(piece.translate(cq.Vector(*offset)), axis, signed, _split_coordinates(features, axis, offset))
+        region = _swept(piece.translate(cq.Vector(*offset)), axis, signed, _split_planes(features, axis, offset))
         total += _overlap(region, obstacle)
         offset[axis] += signed
     return _check(
@@ -500,7 +578,7 @@ def _snap_checks(data: dict, shapes: dict[str, cq.Shape], snaps: list[_Snap], pr
         progress(f"snap fit {snap_id}")
         features = parts[part_id]["features"]
         by_id = {feature["id"]: feature for feature in features}
-        boxes = _solid(by_id[snap.data["beam"]]["shape"]).fuse(_solid(by_id[snap.data["hook"]]["shape"]))
+        boxes = _feature_solid(by_id[snap.data["beam"]]).fuse(_feature_solid(by_id[snap.data["hook"]]))
         expected = sum(abs(s.Volume()) for s in boxes.Solids())
         filled = _overlap(boxes, shapes[part_id])
         passed = expected - filled <= max(VOLUME_TOLERANCE, FILL_TOLERANCE * expected)
@@ -511,7 +589,7 @@ def _snap_checks(data: dict, shapes: dict[str, cq.Shape], snaps: list[_Snap], pr
 
         axis = AXES.index(snap.data["deflection"][-1])
         signed = snap.data["deflection_mm"] if snap.data["deflection"].startswith("plus") else -snap.data["deflection_mm"]
-        hook_region = _swept(snap.hook, axis, signed, _split_coordinates(features, axis, [0.0, 0.0, 0.0]))
+        hook_region = _swept(snap.hook, axis, signed, _split_planes(features, axis, [0.0, 0.0, 0.0]))
         region = snap.envelope.fuse(hook_region)
         obstacles = {} if snap.rest is None else {part_id: snap.rest}
         present = _present_before(data, snap.data["step"])
@@ -560,7 +638,7 @@ def _sweep_checks(data: dict, shapes: dict[str, cq.Shape], progress: Progress) -
             distance = _exit_distance(bounds, _add_bounds([parts[p] for p in present], [0.0, 0.0, 0.0]), direction)
         axis = AXES.index(direction[-1])
         signed = distance if direction.startswith("plus") else -distance
-        region = _swept(start, axis, signed, _split_coordinates(features, axis, [0.0, 0.0, 0.0]))
+        region = _swept(start, axis, signed, _split_planes(features, axis, [0.0, 0.0, 0.0]))
         if not present:
             checks.append(_check("access_clearance", sweep["id"], True, f"{direction} {distance:.6g} mm after {state}; no remaining parts"))
         for part_id in present:
@@ -849,7 +927,7 @@ def _joint_checks(data: dict, shapes: dict[str, cq.Shape], progress: Progress) -
             features = parts_by_id[part_id]["features"]
             shifted = moving.translate(cq.Vector(*start_offset))
             expanded = _laterally_expanded(shifted, axis_idx, clearance, features, start_offset)
-            envelope = _swept(expanded, axis_idx, travel, _split_coordinates(features, axis_idx, start_offset))
+            envelope = _swept(expanded, axis_idx, travel, _split_planes(features, axis_idx, start_offset))
             blocking = {
                 obs_name: _intersection(envelope, obs_shape)
                 for obs_name, obs_shape in obstacles.items()
@@ -947,13 +1025,13 @@ def _open(cache_dir: str | Path | None) -> Cache | None:
 
 def _shape_of(features: list[dict]) -> cq.Shape:
     """全Addの和から全Cutを引く。Addを1つ以上含むこと。"""
-    additives = [_solid(f["shape"]) for f in features if f["operation"] == "add"]
+    additives = [_feature_solid(f) for f in features if f["operation"] == "add"]
     shape: cq.Shape = additives[0]
     for additive in additives[1:]:
         shape = shape.fuse(additive)
     for feature in features:
         if feature["operation"] == "cut":
-            shape = shape.cut(_solid(feature["shape"]))
+            shape = shape.cut(_feature_solid(feature))
     return shape.clean()
 
 

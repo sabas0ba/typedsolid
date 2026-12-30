@@ -210,7 +210,7 @@ impl Grid {
         let back = rotation.map(transpose);
         for (operation, fill) in [(Operation::Add, true), (Operation::Cut, false)] {
             for feature in part.features.iter().filter(|f| f.operation == operation) {
-                let (mut shape_low, mut shape_high) = feature.shape.aabb();
+                let (mut shape_low, mut shape_high) = feature.aabb();
                 if let Some(rotation) = rotation {
                     (shape_low, shape_high) = rotated_box(shape_low, shape_high, rotation);
                 }
@@ -225,7 +225,7 @@ impl Grid {
                             if let Some(back) = &back {
                                 point = apply(back, point);
                             }
-                            if feature.shape.contains(point) {
+                            if feature.contains(point) {
                                 let index = self.index(x, y, z);
                                 self.occupied[index] = fill;
                             }
@@ -2769,6 +2769,7 @@ mod tests {
             role: Role::Generic,
             operation: Operation::Add,
             shape,
+            rotation: None,
         }
     }
 
@@ -2778,6 +2779,7 @@ mod tests {
             role: Role::Generic,
             operation: Operation::Cut,
             shape,
+            rotation: None,
         }
     }
 
@@ -2836,6 +2838,31 @@ mod tests {
         for rule in Rule::VOXEL {
             assert_eq!(status(&checks, rule), Status::Pass, "{rule:?}");
         }
+    }
+
+    /// 20×20×2 mmの板を、中心を通るx軸まわりに40°傾ける。
+    fn tilted_plate() -> Part {
+        let mut plate = add("body", box_shape([-10., -10., -1.], [10., 10., 1.]));
+        plate.rotation = Some(crate::Rotation {
+            axis: Axis::X,
+            angle_deg: 40.0,
+            pivot: [0., 0., 0.],
+        });
+        part(vec![plate])
+    }
+
+    #[test]
+    fn tilted_plate_keeps_its_volume_and_normal_thickness() {
+        let plate = tilted_plate();
+        let grid = Grid::rasterize(&plate, 0.2).unwrap();
+        let cells = grid.occupied.iter().filter(|cell| **cell).count();
+        let volume = cells as f64 * 0.2f64.powi(3);
+        assert!((volume - 800.0).abs() < 800.0 * 0.02, "{volume}");
+        // 厚さは傾けた面の法線方向に2 mmであり、軸方向の断面 (2/cos40° mm) ではない。
+        let pass = evaluate(&model_with(tilted_plate(), policy(1.6, 0.1, 0.2))).unwrap();
+        assert_eq!(status(&pass, Rule::FinalWallThickness), Status::Pass);
+        let fail = evaluate(&model_with(plate, policy(2.4, 0.1, 0.2))).unwrap();
+        assert_eq!(status(&fail, Rule::FinalWallThickness), Status::Fail);
     }
 
     #[test]
@@ -3958,12 +3985,14 @@ mod tests {
                 role: Role::Generic,
                 operation: Operation::Cut,
                 shape: box_shape([2.0, 6.0, 9.0], [18.0, 14.0, 18.0]),
+                rotation: None,
             },
             Feature {
                 id: "nozzle_slot".into(),
                 role: Role::Generic,
                 operation: Operation::Cut,
                 shape: box_shape([8.5, 6.0, -1.0], [11.5, 14.0, 18.0]),
+                rotation: None,
             },
             Feature {
                 id: "vault_left".into(),
@@ -3976,6 +4005,7 @@ mod tests {
                     span: [6.0, 14.0],
                     toward: [Direction::MinusX, Direction::MinusZ],
                 },
+                rotation: None,
             },
             Feature {
                 id: "vault_right".into(),
@@ -3988,6 +4018,7 @@ mod tests {
                     span: [6.0, 14.0],
                     toward: [Direction::PlusX, Direction::MinusZ],
                 },
+                rotation: None,
             },
         ]);
         let mut setup = policy(1.2, 1.2, 0.5);

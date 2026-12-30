@@ -72,13 +72,13 @@ class SweptVolumeTests(unittest.TestCase):
         # 穴を横切るx方向の掃引では、穴の影は材料で覆われる。
         for distance in (5.0, -5.0):
             with self.subTest(distance=distance):
-                swept = _swept(self.plate, 0, distance, [5.0])
+                swept = _swept(self.plate, 0, distance, [([5.0, 0.0, 0.0], [1.0, 0.0, 0.0])])
                 self.assertEqual(len(swept.Solids()), 1)
                 self.assertAlmostEqual(volume(swept), 15 * 10 * 2, places=6)
 
     def test_cylinder_swept_across_its_axis(self):
         rod = cq.Solid.makeCylinder(2, 10, pnt=cq.Vector(0, 0, 0), dir=cq.Vector(0, 1, 0))
-        swept = _swept(rod, 0, 5.0, [0.0])
+        swept = _swept(rod, 0, 5.0, [([0.0, 0.0, 0.0], [1.0, 0.0, 0.0])])
         self.assertAlmostEqual(volume(swept), 40 * math.pi + 200, places=6)
 
     def test_lateral_expansion_is_a_square_minkowski_sum(self):

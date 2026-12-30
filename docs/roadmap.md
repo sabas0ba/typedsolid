@@ -11,7 +11,7 @@ TypedSolid のマイルストーンごとの実装状況と未対応範囲をま
 
 ## M1: 実用筐体の構造と寸法（完了）
 
-- 円柱・穴・ボス、軸平行の丸み（`Fillet`）・面取り（`Chamfer`、IR v15）、24 通りの軸平行剛体変換（`Placement`）、鏡映反転、配列複製、筐体構築ヘルパー
+- 円柱・穴・ボス、軸平行の丸み（`Fillet`）・面取り（`Chamfer`、IR v15）、24 通りの軸平行剛体変換（`Placement`）、鏡映反転、配列複製、軸平行な直線まわりの任意角の回転（`tilt_feature`、IR v16）、筐体構築ヘルパー
 - 公式データシートに基づく部品カタログ（13 基板、直角回転・裏返し配置対応）、支持面接触指定、コネクタ位置と開口整合（`connector_fit`）
 - ボクセル格子上の最終肉厚（`final_wall_thickness`）、接続部断面（`neck_section`）、閉空洞（`closed_cavity`）、オーバーハング・ブリッジ（`support_free`）検査
 - 出力 STL メッシュの多様体性・連結成分・退化三角形・体積検査（`mesh_manifold`、`mesh_volume`）
@@ -50,7 +50,7 @@ TypedSolid のマイルストーンごとの実装状況と未対応範囲をま
 - **薄肉壁要素と八分木局所細分**: 軸平行薄板の 1 要素表現（`BoxMesh`）、非壁薄肉部と丸み・面取り周辺の八分木細分、smoothed aggregation 代数的マルチグリッド（AMG）ソルバ
 - **可視化**: 断面図 SVG、隠線処理済み投影図 SVG、単体 HTML の WebGL 3D ビューア（断面スライス、解析分布の OKLab 色分け、未判定近傍の斜線表示）
 - **整理・収納ヘルパー**: `grid_bin`、`grid_baseplate`、`tool_slots`、`cable_comb` と作例 `examples/desk_organizer.py`
-- **CLI・Linter・公開**: 統合 CLI（`typedsolid`）、静的 CAD Linter（`TS000`〜`TS013`）、IR v15 JSON Schema、ライブ監視付きローカル 3D ビューア、および GitHub Actions によるドキュメントサイト・オンライン 3D デモの GitHub Pages 公開
+- **CLI・Linter・公開**: 統合 CLI（`typedsolid`）、静的 CAD Linter（`TS000`〜`TS013`）、IR v16 JSON Schema、ライブ監視付きローカル 3D ビューア、および GitHub Actions によるドキュメントサイト・オンライン 3D デモの GitHub Pages 公開
 
 ## 未対応・今後の検討事項
 

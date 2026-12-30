@@ -145,7 +145,10 @@ def _geometry_suggestions(
         # 造形板側の水平エッジにcut Filletがあると初層直上が急勾配overhangになる。
         bottom_fillets = []
         for feat in part.features:
-            if feat.operation == "cut" and isinstance(feat.shape, Fillet) and feat.shape.axis != up_dir[-1]:
+            if (
+                feat.operation == "cut" and isinstance(feat.shape, Fillet) and feat.rotation is None
+                and feat.shape.axis != up_dir[-1]
+            ):
                 plane = [i for i in range(3) if i != _AXES.index(feat.shape.axis)]
                 slot = plane.index(up_idx)
                 if feat.shape.toward[slot] == bed_toward:

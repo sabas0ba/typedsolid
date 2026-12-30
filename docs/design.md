@@ -37,22 +37,24 @@ JSON を FFI および保存境界とし、Python スクリプトの文字列評
 
 部品カタログは IR を組み立てるための寸法データであり、検証には関与しない。カタログが返す `Keepout` や `Feature` は手書きのものと区別されず、同じ Rust コアで検証される。登録値は公式資料が寸法線として与える数値に限り、記載のない項目は `None` として利用者に指定を求める。詳細は [部品カタログ](catalog.md) を参照する。
 
-## IR v15
+## IR v16
 
 ### 座標系と基本構造
 
 - 長さの単位は mm。座標は右手系で全 `Part` 共通とし、`+Z` を上方とする。
-- IR は単一の組立座標系で表す。Python API の `Placement`（立方体回転群 $SO(3, \mathbb{Z})$ の 24 姿勢 + 並進）、鏡映反転、配列複製が整数行列演算により丸め誤差なく IR 座標へ展開する。任意角の非軸平行プリミティブは扱わない。
-- `Model` は `schema_version=15` のほか、`parts`、`keepouts`、`sweeps`、`assembly`、`fasteners`、`materials`、`snap_fits`、`connectors`、`joints`、`strap_holes`、`tolerances`、`analyses`、`policy` を持つ。`analyses` などの任意項目は空であれば出力を省略する。Python 側では `Model.from_json` で旧版を含む JSON から正規化済みの `Model` を復元できる。
+- IR は単一の組立座標系で表す。Python API の `Placement`（立方体回転群 $SO(3, \mathbb{Z})$ の 24 姿勢 + 並進）、鏡映反転、配列複製が整数行列演算により丸め誤差なく IR 座標へ展開する。プリミティブ自体は軸平行に限り、任意角の配置は `Feature` の `rotation` で表す。
+- `Model` は `schema_version=16` のほか、`parts`、`keepouts`、`sweeps`、`assembly`、`fasteners`、`materials`、`snap_fits`、`connectors`、`joints`、`strap_holes`、`tolerances`、`analyses`、`policy` を持つ。`analyses` などの任意項目は空であれば出力を省略する。Python 側では `Model.from_json` で旧版を含む JSON から正規化済みの `Model` を復元できる。
 - `Part` は単独の製造部品を表す。`Feature` の ID は `Part` 内で一意とし、`Part` ID と `Keepout` ID は各名前空間内で一意とする。
 - `Part` は製造案 `manufacturing`（1〜16 件）と、採用する案の ID `adopted` を持つ。IR の座標は組立状態の姿勢であり、製造時の姿勢は製造案側で持つ。
-- `Feature` は `shape`、`role`、`operation` を持つ。`role` は `base` / `wall` / `mount` / `rib` / `generic` のいずれかだが、ロールだけで強度を保証しない。
+- `Feature` は `shape`、`role`、`operation` と任意の `rotation` を持つ。`role` は `base` / `wall` / `mount` / `rib` / `generic` のいずれかだが、ロールだけで強度を保証しない。
+- `rotation` は `pivot` を通り `axis` に平行な直線まわりに、右手系で `angle_deg`（-360〜360）回す回転である。`shape` を軸平行に記述したうえで全体を回す。点の包含は逆回転した点を `shape` で判定し、部品の外接直方体は回した 8 頂点から求める。Python API の `tilt_feature` は同じ軸の回転を 1 つに合成し、異なる軸の回転は 1 つの軸平行な直線まわりの回転にならないため拒否する。`Placement`、直角回転、鏡映は `rotation` の軸・角度・pivot も同じ行列で移す。
+- `rotation` を持つフィーチャは、スナップフィットの `beam`・`hook` とコネクタの `opening` には使えない。これらは直方体の面を前提とするためである。確保領域と掃引の形状は回転を持たない。
 - Boolean 演算の意味は「すべての `add` の和集合から、すべての `cut` の和集合を引く」であり、記述順依存の逐次 CSG ではない。`cut` は生成用であり、最小プリミティブ寸法ルールの対象外とする。
 - ID は小文字 ASCII 英字で始まり、小文字英数字とアンダースコアのみ、64 文字以内とする。パストラバーサル文字列と Windows 予約名は拒否する。
 
 ### プリミティブ形状
 
-`shape` は `kind` で分岐し、すべて軸平行に限定する。OCCT の辺番号やトポロジ探索を使うフィレット・面取り演算は用いない。
+`shape` は `kind` で分岐し、すべて軸平行に記述する（傾けるときは `rotation` を使う）。OCCT の辺番号やトポロジ探索を使うフィレット・面取り演算は用いない。
 
 | `kind` | パラメータ | 説明と用途 |
 | --- | --- | --- |
@@ -89,7 +91,7 @@ JSON を FFI および保存境界とし、Python スクリプトの文字列評
 
 ### 旧版からの昇格
 
-`schema_version` が 1〜14 の JSON は、読み込み時に順に昇格して v15 へ変換する。出力は常に v15 である。各版に存在しないフィールドが旧版 JSON に現れた場合は入力を拒否する。
+`schema_version` が 1〜15 の JSON は、読み込み時に順に昇格して v16 へ変換する。出力は常に v16 である。各版に存在しないフィールドが旧版 JSON に現れた場合は入力を拒否する。
 
 | 昇格 | 変換内容 |
 | --- | --- |
@@ -107,6 +109,7 @@ JSON を FFI および保存境界とし、Python スクリプトの文字列評
 | v12 → v13 | 解析ケース・解析用材料定数なしとしてそのまま受理 |
 | v13 → v14 | `fillet` なしとしてそのまま受理 |
 | v14 → v15 | `chamfer` なしとしてそのまま受理 |
+| v15 → v16 | `rotation` なしとしてそのまま受理 |
 
 Python API の `Keepout(access=...)` は、`to_json` 時に `Sweep` へ展開する省略形として維持している。
 

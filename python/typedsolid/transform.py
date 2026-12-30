@@ -1,21 +1,25 @@
-"""24通りの軸平行剛体変換、鏡映反転、等間隔配列複製。
+"""24通りの軸平行剛体変換、鏡映反転、等間隔配列複製、軸平行な直線まわりの任意角の回転。
 
-IRのprimitiveはすべて軸平行であるため、許容する回転は立方体の回転群 SO(3, Z) の24要素に限る。
-三角関数を使わず整数行列 {-1, 0, 1} だけで計算するため、丸め誤差による軸からのずれが生じない。
+IRのprimitiveはすべて軸平行であるため、形状そのものを動かす回転は立方体の回転群 SO(3, Z) の24要素に限る。
+これらは三角関数を使わず整数行列 {-1, 0, 1} だけで計算するため、丸め誤差による軸からのずれが生じない。
+任意角の回転は形状を変えず、Featureの`rotation`として持たせる (`tilt_feature`)。軸平行変換は
+`rotation`の軸・角度・pivotも合わせて移す。
 """
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+import math
 from typing import Literal
 
 from .model import (
     AtConnector, AtFastener, AtKeepout, Axis, Box, Chamfer, Clearance, Cylinder, Direction, Fastener, Feature, Fillet,
-    Keepout, Region, Shape, Surface, Sweep, Vec3,
+    Keepout, Region, Rotation, Shape, Surface, Sweep, Vec3,
 )
 
 __all__ = [
     "Placement", "RightAngle", "linear_pattern", "mirror_feature", "mirror_features", "mirror_shape",
-    "rotate_feature", "rotate_shape", "translate_feature", "translate_features", "translate_shape",
+    "rotate_feature", "rotate_shape", "tilt_feature", "tilt_features", "translate_feature", "translate_features",
+    "translate_shape",
 ]
 
 RightAngle = Literal[0, 90, 180, 270]
@@ -166,6 +170,39 @@ def _apply_shape(matrix: Matrix3, origin: Vec3, shape: Shape) -> Shape:
     raise TypeError(f"unsupported shape: {shape!r}")
 
 
+def _determinant(matrix: Matrix3) -> int:
+    (a, b, c), (d, e, f), (g, h, i) = matrix
+    return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+
+
+def _apply_rotation(matrix: Matrix3, origin: Vec3, rotation: Rotation | None) -> Rotation | None:
+    """featureの回転を軸平行変換 x ↦ matrix·x + origin で移す。
+
+    M R_a(θ) M⁻¹ は M e_a を軸とする det(M)·θ の回転である。M e_a = ±e_b なので、
+    e_b まわりの角度は ±det(M)·θ となる。
+    """
+    if rotation is None:
+        return None
+    index = _AXES.index(rotation.axis)
+    image = (matrix[0][index], matrix[1][index], matrix[2][index])
+    new_index = next(i for i in range(3) if image[i] != 0)
+    sign = image[new_index] * _determinant(matrix)
+    return Rotation(
+        _AXES[new_index],
+        rotation.angle_deg * sign,
+        _apply_point(matrix, origin, rotation.pivot),
+    )
+
+
+def _transformed_feature(feature: Feature, matrix: Matrix3, origin: Vec3, *, id: str) -> Feature:
+    return replace(
+        feature,
+        id=id,
+        shape=_apply_shape(matrix, origin, feature.shape),
+        rotation=_apply_rotation(matrix, origin, feature.rotation),
+    )
+
+
 def _prefixed(id: str, prefix: str) -> str:
     return f"{prefix}{id}" if prefix else id
 
@@ -214,7 +251,7 @@ class Placement:
         return Clearance(default=clearance.default, **faces)
 
     def feature(self, feature: Feature, *, prefix: str = "") -> Feature:
-        return replace(feature, id=_prefixed(feature.id, prefix), shape=self.shape(feature.shape))
+        return _transformed_feature(feature, self.matrix(), self.origin, id=_prefixed(feature.id, prefix))
 
     def features(self, features: Sequence[Feature], *, prefix: str = "") -> tuple[Feature, ...]:
         return tuple(self.feature(item, prefix=prefix) for item in features)
@@ -275,7 +312,7 @@ def translate_shape(shape: Shape, offset: Vec3) -> Shape:
 
 def translate_feature(feature: Feature, offset: Vec3, *, new_id: str | None = None) -> Feature:
     """Feature を offset だけ平行移動する。"""
-    return replace(feature, id=feature.id if new_id is None else new_id, shape=translate_shape(feature.shape, offset))
+    return Placement(origin=offset).feature(replace(feature, id=feature.id if new_id is None else new_id))
 
 
 def translate_features(features: Sequence[Feature], offset: Vec3, *, prefix: str = "") -> tuple[Feature, ...]:
@@ -287,6 +324,11 @@ def rotate_shape(
     shape: Shape, axis: Axis, turn_deg: RightAngle, *, center: Vec3 = (0.0, 0.0, 0.0),
 ) -> Shape:
     """center を通る axis (+X, +Y, +Z) 周りに右手系で turn_deg (0, 90, 180, 270°) 回転する。"""
+    matrix, shift = _right_angle(axis, turn_deg, center)
+    return _apply_shape(matrix, shift, shape)
+
+
+def _right_angle(axis: Axis, turn_deg: RightAngle, center: Vec3) -> tuple[Matrix3, Vec3]:
     if axis not in _AXES:
         raise ValueError(f"invalid axis: {axis!r}")
     if isinstance(turn_deg, bool) or turn_deg not in _TURN_MATRIX:
@@ -299,8 +341,7 @@ def rotate_shape(
     else:
         matrix = ((c, 0, s), (0, 1, 0), (-s, 0, c))
     rc = _apply_point(matrix, (0.0, 0.0, 0.0), center)
-    shift = (center[0] - rc[0], center[1] - rc[1], center[2] - rc[2])
-    return _apply_shape(matrix, shift, shape)
+    return matrix, (center[0] - rc[0], center[1] - rc[1], center[2] - rc[2])
 
 
 def rotate_feature(
@@ -308,15 +349,17 @@ def rotate_feature(
     center: Vec3 = (0.0, 0.0, 0.0), new_id: str | None = None,
 ) -> Feature:
     """Feature を指定軸周りに直角回転する。"""
-    return replace(
-        feature,
-        id=feature.id if new_id is None else new_id,
-        shape=rotate_shape(feature.shape, axis, turn_deg, center=center),
-    )
+    matrix, shift = _right_angle(axis, turn_deg, center)
+    return _transformed_feature(feature, matrix, shift, id=feature.id if new_id is None else new_id)
 
 
 def mirror_shape(shape: Shape, axis: Axis, coordinate_mm: float = 0.0) -> Shape:
     """平面 x_axis = coordinate_mm に関して形状を鏡映反転する。"""
+    matrix, shift = _mirror(axis, coordinate_mm)
+    return _apply_shape(matrix, shift, shape)
+
+
+def _mirror(axis: Axis, coordinate_mm: float) -> tuple[Matrix3, Vec3]:
     if axis not in _AXES:
         raise ValueError(f"invalid axis: {axis!r}")
     idx = _AXES.index(axis)
@@ -325,17 +368,16 @@ def mirror_shape(shape: Shape, axis: Axis, coordinate_mm: float = 0.0) -> Shape:
     matrix: Matrix3 = tuple(tuple(row) for row in rows)  # type: ignore[assignment]
     shift_list = [0.0, 0.0, 0.0]
     shift_list[idx] = 2.0 * coordinate_mm
-    return _apply_shape(matrix, (shift_list[0], shift_list[1], shift_list[2]), shape)
+    return matrix, (shift_list[0], shift_list[1], shift_list[2])
 
 
 def mirror_feature(
     feature: Feature, axis: Axis, coordinate_mm: float = 0.0, *, new_id: str | None = None,
 ) -> Feature:
     """Feature を平面 x_axis = coordinate_mm に関して鏡映反転する。"""
-    return replace(
-        feature,
-        id=new_id if new_id is not None else f"{feature.id}_mirrored",
-        shape=mirror_shape(feature.shape, axis, coordinate_mm),
+    matrix, shift = _mirror(axis, coordinate_mm)
+    return _transformed_feature(
+        feature, matrix, shift, id=new_id if new_id is not None else f"{feature.id}_mirrored",
     )
 
 
@@ -370,3 +412,83 @@ def linear_pattern(
             item_id = f"{base_id}_{step}" if count > 1 or prefix else base_id
             out.append(translate_feature(item, offset, new_id=item_id))
     return tuple(out)
+
+
+def _angle_matrix(axis: Axis, angle_deg: float) -> tuple[tuple[float, float, float], ...]:
+    """axis まわりに右手系で angle_deg 回す行列。Rust coreの`Rotation::matrix`と同じ式とする。"""
+    angle = math.radians(angle_deg)
+    c, s = math.cos(angle), math.sin(angle)
+    if axis == "x":
+        return ((1.0, 0.0, 0.0), (0.0, c, -s), (0.0, s, c))
+    if axis == "y":
+        return ((c, 0.0, s), (0.0, 1.0, 0.0), (-s, 0.0, c))
+    return ((c, -s, 0.0), (s, c, 0.0), (0.0, 0.0, 1.0))
+
+
+def _turned(axis: Axis, angle_deg: float, pivot: Vec3, point: Vec3) -> Vec3:
+    matrix = _angle_matrix(axis, angle_deg)
+    local = tuple(point[i] - pivot[i] for i in range(3))
+    return tuple(  # type: ignore[return-value]
+        pivot[r] + sum(matrix[r][c] * local[c] for c in range(3)) for r in range(3)
+    )
+
+
+def _normalized(angle_deg: float) -> float:
+    """角度を (-180, 180] に収める。"""
+    angle = math.fmod(angle_deg, 360.0)
+    if angle <= -180.0:
+        angle += 360.0
+    elif angle > 180.0:
+        angle -= 360.0
+    return angle
+
+
+def tilt_feature(
+    feature: Feature, axis: Axis, angle_deg: float, *,
+    pivot: Vec3 = (0.0, 0.0, 0.0), new_id: str | None = None,
+) -> Feature:
+    """Feature を pivot を通る axis に平行な直線まわりに、右手系で angle_deg 回す。
+
+    形状は軸平行のまま残し、回転を`rotation`に持たせる。すでに同じ軸の回転を持つ場合は
+    1つの回転に合成する。異なる軸の回転は1つの軸平行な直線まわりの回転に合成できないため拒否する。
+    合成した角度が0°になる場合は平行移動となり、形状を動かして回転を除く。
+    """
+    if axis not in _AXES:
+        raise ValueError(f"invalid axis: {axis!r}")
+    if isinstance(angle_deg, bool) or not math.isfinite(angle_deg):
+        raise ValueError(f"angle_deg must be a finite number; got {angle_deg!r}")
+    new = feature.id if new_id is None else new_id
+    current = feature.rotation
+    if current is None:
+        return replace(feature, id=new, rotation=Rotation(axis, float(angle_deg), tuple(map(float, pivot))))
+    if current.axis != axis:
+        raise ValueError(
+            f"feature {feature.id} is already rotated about {current.axis}; rotations about different axes "
+            "do not compose into one rotation about an axis-parallel line"
+        )
+    total = _normalized(current.angle_deg + angle_deg)
+    # 合成した変換 x ↦ R x + t の並進成分 t は、原点の行き先である。
+    origin = _turned(axis, angle_deg, pivot, _turned(axis, current.angle_deg, current.pivot, (0.0, 0.0, 0.0)))
+    if abs(total) < 1e-12:
+        return replace(feature, id=new, shape=translate_shape(feature.shape, origin), rotation=None)
+    # (I - R) p = t を回転面の2成分で解く。軸方向の成分はpivotの値に影響しない。
+    matrix = _angle_matrix(axis, total)
+    u, v = _plane_indices(_AXES.index(axis))
+    a, b = 1.0 - matrix[u][u], -matrix[u][v]
+    c, d = -matrix[v][u], 1.0 - matrix[v][v]
+    det = a * d - b * c
+    solved = [0.0, 0.0, 0.0]
+    solved[_AXES.index(axis)] = float(pivot[_AXES.index(axis)])
+    solved[u] = (d * origin[u] - b * origin[v]) / det
+    solved[v] = (a * origin[v] - c * origin[u]) / det
+    return replace(feature, id=new, rotation=Rotation(axis, total, (solved[0], solved[1], solved[2])))
+
+
+def tilt_features(
+    features: Sequence[Feature], axis: Axis, angle_deg: float, *,
+    pivot: Vec3 = (0.0, 0.0, 0.0), prefix: str = "",
+) -> tuple[Feature, ...]:
+    """複数の Feature を pivot を通る axis に平行な直線まわりに angle_deg 回す。"""
+    return tuple(
+        tilt_feature(item, axis, angle_deg, pivot=pivot, new_id=_prefixed(item.id, prefix)) for item in features
+    )

@@ -10,9 +10,9 @@ from .model import (
     DEFAULT_PLAN, Analyses, Assembly, AtConnector, AtFastener, AtKeepout, Box, Chamfer, Clearance, Connector,
     Convection, Cylinder, Elastic, Fastener, Fdm, Feature, Fillet, FixedTemperature, Force, HeatInput, Insert,
     Joint, Keepout, ManufacturingPlan, Material, Milling, ModalCase, Model, Molding, Move, Orientation, Part, Payload,
-    PlugSource, Policy, PrismaticJoint, Release, Resin, RevoluteJoint, Screw, SelfTapping, SnapFit, StabilityCase,
-    Step, StrapHole, StructuralCase, Surface, Sweep, ThermalCase, ToleranceFit, bevel_edge, boss, hole, inner_chamfer,
-    inner_fillet, round_edge,
+    PlugSource, Policy, PrismaticJoint, Release, Resin, RevoluteJoint, Rotation, Screw, SelfTapping, SnapFit,
+    StabilityCase, Step, StrapHole, StructuralCase, Surface, Sweep, ThermalCase, ToleranceFit, bevel_edge, boss, hole,
+    inner_chamfer, inner_fillet, round_edge,
 )
 from .orient import (
     OrientationAdvice, OrientationCandidate, apply_recommended_orientations, recommend_part_orientations,
@@ -25,7 +25,7 @@ from .storage import (
 )
 from .transform import (
     Placement, RightAngle, linear_pattern, mirror_feature, mirror_features, mirror_shape, rotate_feature,
-    rotate_shape, translate_feature, translate_features, translate_shape,
+    rotate_shape, tilt_feature, tilt_features, translate_feature, translate_features, translate_shape,
 )
 
 __all__ = [
@@ -35,6 +35,7 @@ __all__ = [
     "Chamfer", "Fillet", "bevel_edge", "inner_chamfer", "inner_fillet", "round_edge",
     "Placement", "RightAngle", "linear_pattern", "mirror_feature", "mirror_features", "mirror_shape",
     "rotate_feature", "rotate_shape", "translate_feature", "translate_features", "translate_shape",
+    "Rotation", "tilt_feature", "tilt_features",
     "box_shell", "mating_lip", "standoff_gussets", "vent_slits",
     "CableComb", "GridBaseplate", "GridBin", "ToolOrganizer", "ToolSlot",
     "cable_comb", "grid_baseplate", "grid_bin", "tool_slots",

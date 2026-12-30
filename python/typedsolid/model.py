@@ -75,11 +75,23 @@ Shape = Box | Cylinder | Fillet | Chamfer
 
 
 @dataclass(frozen=True)
+class Rotation:
+    """軸平行な直線まわりの回転。pivotを通りaxisに平行な直線を軸に、右手系でangle_deg回す。
+    回す前の形状はShapeの軸平行primitiveのまま記述する。通常はtransform.tilt_featureで付ける。"""
+
+    axis: Axis
+    angle_deg: float
+    pivot: Vec3 = (0.0, 0.0, 0.0)
+
+
+@dataclass(frozen=True)
 class Feature:
     id: str
     shape: Shape
     role: Role = "generic"
     operation: Operation = "add"
+    # 省略するとshapeをそのまま置く。
+    rotation: Rotation | None = None
 
 
 def hole(id: str, axis: Axis, center: Vec2, diameter: float, span: Vec2, role: Role = "mount") -> Feature:
@@ -705,7 +717,7 @@ class Policy:
 
 def _without_unset(value: Any) -> Any:
     """未指定の値をJSONから除く。対象は面別clearance、stepのfit_clearance_mm、Sweepの省略可能な値、
-    部品のmaterial、材料の省略可能な定数、keepoutのattached_to、解析ケースのmax_deflection_mmとvoxel_mmである。
+    部品のmaterial、featureのrotation、材料の省略可能な定数、keepoutのattached_to、解析ケースのmax_deflection_mmとvoxel_mmである。
 
     asdictはtupleをtupleのまま返すため、listと同じに扱わないと入れ子を降りられない。
     """
@@ -745,6 +757,10 @@ def _shape_from_dict(data: dict) -> Shape:
             tuple(data["span"]), tuple(data["toward"]),
         )
     raise ValueError(f"unsupported shape kind: {kind}")
+
+
+def _rotation_from_dict(data: dict) -> Rotation:
+    return Rotation(data["axis"], data["angle_deg"], tuple(data["pivot"]))
 
 
 def _process_from_dict(data: dict) -> Process:
@@ -799,7 +815,7 @@ class Model:
     parts: tuple[Part, ...]
     keepouts: tuple[Keepout, ...] = ()
     policy: Policy = field(default_factory=Policy)
-    schema_version: int = 15
+    schema_version: int = 16
     units: Literal["mm"] = "mm"
     # 後から加えたfieldは末尾に置き、既存の位置引数 (parts, keepouts, policy) を保つ。
     assembly: Assembly = field(default_factory=Assembly)
@@ -828,6 +844,7 @@ class Model:
                         shape=_shape_from_dict(feat["shape"]),
                         role=feat["role"],
                         operation=feat["operation"],
+                        rotation=_rotation_from_dict(feat["rotation"]) if "rotation" in feat else None,
                     )
                     for feat in part["features"]
                 ),

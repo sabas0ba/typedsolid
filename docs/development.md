@@ -72,7 +72,7 @@ Rust 単体テストは `typedsolid-core` を対象とし、PyO3 バインディ
 .venv/bin/typedsolid inspect examples/uno_r4_enclosure.py
 .venv/bin/typedsolid preflight examples/uno_r4_enclosure.py
 .venv/bin/typedsolid catalog arduino_uno_r4_wifi
-.venv/bin/typedsolid schema -o .work/ir-v15.schema.json
+.venv/bin/typedsolid schema -o .work/ir-v16.schema.json
 .venv/bin/typedsolid cache clear .work/cache
 
 # 全検査・3D ビューア・成果物出力

@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// 本buildが生成するschema。読み込みは旧版からの昇格も受理する。
-pub const SCHEMA_VERSION: u32 = 15;
+pub const SCHEMA_VERSION: u32 = 16;
 
 /// 座標の絶対値上限。単位はmm。
 const COORDINATE_LIMIT_MM: f64 = 1e6;
@@ -507,6 +507,119 @@ pub struct Feature {
     pub role: Role,
     pub operation: Operation,
     pub shape: Shape,
+    /// 形状を置く回転。省略すると`shape`をそのまま置く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<Rotation>,
+}
+
+/// 軸平行な直線まわりの回転。`pivot`を通り`axis`に平行な直線を軸に、右手系で`angle_deg`回す。
+/// 回す前の形状は`Shape`の軸平行primitiveのまま記述する。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rotation {
+    pub axis: Axis,
+    pub angle_deg: f64,
+    /// 回転軸が通る点。`axis`方向の成分は結果に影響しない。単位はmm。
+    pub pivot: [f64; 3],
+}
+
+impl Rotation {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.angle_deg.is_finite() || self.angle_deg.abs() > 360.0 {
+            return Err("rotation angle_deg must be finite and within ±360".into());
+        }
+        for value in self.pivot {
+            finite_coordinate(value)?;
+        }
+        Ok(())
+    }
+
+    /// 回す前の座標から回した後の座標への回転行列。
+    pub fn matrix(&self) -> Matrix3 {
+        let (s, c) = self.angle_deg.to_radians().sin_cos();
+        match self.axis {
+            Axis::X => [[1., 0., 0.], [0., c, -s], [0., s, c]],
+            Axis::Y => [[c, 0., s], [0., 1., 0.], [-s, 0., c]],
+            Axis::Z => [[c, -s, 0.], [s, c, 0.], [0., 0., 1.]],
+        }
+    }
+
+    /// 回す前の点を回した後の点へ移す。
+    pub fn forward(&self, point: [f64; 3]) -> [f64; 3] {
+        self.about_pivot(&self.matrix(), point)
+    }
+
+    /// 回した後の点を回す前の点へ戻す。
+    pub fn inverse(&self, point: [f64; 3]) -> [f64; 3] {
+        self.about_pivot(&transpose(&self.matrix()), point)
+    }
+
+    fn about_pivot(&self, matrix: &Matrix3, point: [f64; 3]) -> [f64; 3] {
+        let local = std::array::from_fn(|axis| point[axis] - self.pivot[axis]);
+        let moved = apply(matrix, local);
+        std::array::from_fn(|axis| moved[axis] + self.pivot[axis])
+    }
+
+    /// 回す前のboxの8頂点を回した外接box。
+    fn bound(&self, low: [f64; 3], high: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+        let matrix = self.matrix();
+        let mut out = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for corner in 0..8 {
+            let point = std::array::from_fn(|axis| {
+                if corner & (1 << axis) == 0 {
+                    low[axis]
+                } else {
+                    high[axis]
+                }
+            });
+            for (axis, value) in self.about_pivot(&matrix, point).into_iter().enumerate() {
+                out.0[axis] = out.0[axis].min(value);
+                out.1[axis] = out.1[axis].max(value);
+            }
+        }
+        out
+    }
+}
+
+impl Feature {
+    /// 置いた形状の軸平行境界box。回した形状では、回す前のAABBの8頂点を回した外接boxとする。
+    pub fn aabb(&self) -> ([f64; 3], [f64; 3]) {
+        let (low, high) = self.shape.aabb();
+        match &self.rotation {
+            None => (low, high),
+            Some(rotation) => rotation.bound(low, high),
+        }
+    }
+
+    /// 置いた形状が点を含むか。回した形状では点を回す前の座標へ戻して判定する。
+    pub fn contains(&self, point: [f64; 3]) -> bool {
+        match &self.rotation {
+            None => self.shape.contains(point),
+            Some(rotation) => self.shape.contains(rotation.inverse(point)),
+        }
+    }
+
+    /// 回していないboxならその範囲。snap fitの梁やコネクタの開口のように、軸平行の面を前提に
+    /// 寸法を読む参照先に使う。
+    pub fn axis_aligned_box(&self) -> Option<([f64; 3], [f64; 3])> {
+        match (&self.shape, &self.rotation) {
+            (Shape::Box { min, max }, None) => Some((*min, *max)),
+            _ => None,
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        self.shape.validate()?;
+        if let Some(rotation) = &self.rotation {
+            rotation.validate()?;
+            let (low, high) = self.aabb();
+            for axis in 0..3 {
+                finite_coordinate(low[axis])?;
+                finite_coordinate(high[axis])?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -547,7 +660,7 @@ impl Part {
             .iter()
             .filter(|f| f.operation == Operation::Add)
         {
-            let (low, high) = feature.shape.aabb();
+            let (low, high) = feature.aabb();
             result = Some(match result {
                 None => (low, high),
                 Some((current_low, current_high)) => {
@@ -1426,10 +1539,7 @@ fn box_bounds(part: &Part, feature_id: &str) -> Option<([f64; 3], [f64; 3])> {
     part.features
         .iter()
         .find(|f| f.id == feature_id && f.operation == Operation::Add)
-        .and_then(|f| match f.shape {
-            Shape::Box { min, max } => Some((min, max)),
-            Shape::Cylinder { .. } | Shape::Fillet { .. } | Shape::Chamfer { .. } => None,
-        })
+        .and_then(Feature::axis_aligned_box)
 }
 
 impl SnapFit {
@@ -1488,7 +1598,7 @@ impl SnapFit {
             || box_bounds(part, &self.hook).is_none()
         {
             return Err(format!(
-                "snap fit {id}: beam and hook must be distinct add boxes of part {}",
+                "snap fit {id}: beam and hook must be distinct unrotated add boxes of part {}",
                 self.part
             ));
         }
@@ -1598,9 +1708,9 @@ impl Connector {
                     self.id, self.part, self.opening
                 )
             })?;
-        if opening.operation != Operation::Cut || !opening.shape.is_box() {
+        if opening.operation != Operation::Cut || opening.axis_aligned_box().is_none() {
             return Err(format!(
-                "connector {}: opening {} must be a cut box",
+                "connector {}: opening {} must be an unrotated cut box",
                 self.id, self.opening
             ));
         }
@@ -2589,7 +2699,26 @@ fn upgrade_v14(value: &mut Value) -> Result<(), String> {
             }
         }
     }
-    root.insert("schema_version".into(), json!(SCHEMA_VERSION));
+    root.insert("schema_version".into(), json!(15));
+    Ok(())
+}
+
+/// schema v15のJSONをv16へ変換する。v15はfeatureの回転を持たないため、そのまま受理し、
+/// v15の入力に`rotation`を持つfeatureが現れた場合は拒否する。
+fn upgrade_v15(value: &mut Value) -> Result<(), String> {
+    let root = value.as_object_mut().ok_or("model must be a JSON object")?;
+    let rotated = root
+        .get("parts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part.get("features").and_then(Value::as_array))
+        .flatten()
+        .any(|feature| feature.get("rotation").is_some());
+    if rotated {
+        return Err("schema_version 15 does not define feature rotation".into());
+    }
+    root.insert("schema_version".into(), json!(16));
     Ok(())
 }
 
@@ -2661,6 +2790,7 @@ impl Model {
             upgrade_v12,
             upgrade_v13,
             upgrade_v14,
+            upgrade_v15,
         ];
         match value.get("schema_version").and_then(Value::as_u64) {
             Some(version) if (1..=u64::from(SCHEMA_VERSION)).contains(&version) => {
@@ -2732,7 +2862,6 @@ impl Model {
                     return Err(format!("invalid or duplicate feature id: {}", feature.id));
                 }
                 feature
-                    .shape
                     .validate()
                     .map_err(|e| format!("{}/{}: {e}", part.id, feature.id))?;
             }
@@ -2923,7 +3052,9 @@ impl Model {
                 .iter()
                 .find(|s| s.id == connector.sweep)
                 .ok_or("validated connector sweep lost")?;
-            let (hole_min, hole_max) = box_of(&opening.shape);
+            let (hole_min, hole_max) = opening
+                .axis_aligned_box()
+                .ok_or("validated connector opening lost")?;
             let (plug_min, plug_max) =
                 box_of(sweep.shape.as_ref().ok_or("validated sweep shape lost")?);
             let axis = sweep.direction.axis().index();
@@ -4033,6 +4164,7 @@ mod tests {
                     role: Role::Base,
                     operation: Operation::Add,
                     shape: plate(),
+                    rotation: None,
                 }],
                 material: None,
                 manufacturing: vec![test_plan("fdm", Direction::PlusZ)],
@@ -4284,6 +4416,7 @@ mod tests {
                 role: Role::Generic,
                 operation: Operation::Add,
                 shape,
+                rotation: None,
             });
             m.validate()
         };
@@ -4349,6 +4482,7 @@ mod tests {
             role: Role::Generic,
             operation: Operation::Add,
             shape: corner_fillet(),
+            rotation: None,
         });
         let mut value = serde_json::to_value(&m).unwrap();
         value["schema_version"] = 13.into();
@@ -4403,6 +4537,7 @@ mod tests {
                 role: Role::Generic,
                 operation: Operation::Add,
                 shape,
+                rotation: None,
             });
             m.validate()
         };
@@ -4494,6 +4629,7 @@ mod tests {
             role: Role::Generic,
             operation: Operation::Add,
             shape: corner_fillet(),
+            rotation: None,
         });
         let mut v14_with_fillet = serde_json::to_value(&m).unwrap();
         v14_with_fillet["schema_version"] = 14.into();
@@ -4509,6 +4645,7 @@ mod tests {
             role: Role::Generic,
             operation: Operation::Add,
             shape: corner_chamfer(),
+            rotation: None,
         });
         let mut v14_with_chamfer = serde_json::to_value(&m).unwrap();
         v14_with_chamfer["schema_version"] = 14.into();
@@ -4540,6 +4677,7 @@ mod tests {
                 min: [0.0, 0.0, 0.0],
                 max: [2.0, 8.0, 10.0],
             },
+            rotation: None,
         };
         let shelf = Feature {
             id: "shelf".into(),
@@ -4549,6 +4687,7 @@ mod tests {
                 min: [2.0, 0.0, 8.0],
                 max: [6.0, 8.0, 10.0],
             },
+            rotation: None,
         };
         assert_eq!(
             support_status(vec![wall.clone(), shelf.clone()]),
@@ -4565,6 +4704,7 @@ mod tests {
                 span: [0.0, 8.0],
                 toward: [Direction::PlusX, Direction::MinusZ],
             },
+            rotation: None,
         };
         assert_eq!(support_status(vec![wall, shelf, gusset]), Status::Pass);
 
@@ -4577,6 +4717,7 @@ mod tests {
                 min: [0.3, 0.0, 0.0],
                 max: [10.3, 8.0, 10.0],
             },
+            rotation: None,
         };
         let bottom_fillet = Feature {
             id: "bottom_fillet".into(),
@@ -4589,6 +4730,7 @@ mod tests {
                 span: [-1.0, 9.0],
                 toward: [Direction::PlusX, Direction::PlusZ],
             },
+            rotation: None,
         };
         let bottom_chamfer = Feature {
             id: "bottom_chamfer".into(),
@@ -4601,6 +4743,7 @@ mod tests {
                 span: [-1.0, 9.0],
                 toward: [Direction::PlusX, Direction::PlusZ],
             },
+            rotation: None,
         };
         assert_eq!(
             support_status(vec![block.clone(), bottom_fillet]),
@@ -4879,6 +5022,7 @@ mod tests {
                     min: [0., 0., 2.],
                     max: [10., 10., 4.],
                 },
+                rotation: None,
             }],
             material: None,
             manufacturing: vec![test_plan("fdm", Direction::PlusZ)],
@@ -5293,6 +5437,7 @@ mod tests {
             role: Role::Generic,
             operation: Operation::Add,
             shape: Shape::Box { min, max },
+            rotation: None,
         }
     }
 
@@ -5673,6 +5818,7 @@ mod tests {
                     min: [0., 0., 0.],
                     max: [2., 20., 10.],
                 },
+                rotation: None,
             },
             Feature {
                 id: "port".into(),
@@ -5682,6 +5828,7 @@ mod tests {
                     min: [-1., 5., 3.],
                     max: [3., 15., 7.],
                 },
+                rotation: None,
             },
         ];
         m.sweeps = vec![Sweep {
@@ -5890,6 +6037,7 @@ mod tests {
                     radius: 2.0,
                     span: [-1.0, 5.0],
                 },
+                rotation: None,
             },
         ];
         m.strap_holes = vec![StrapHole {
@@ -6009,5 +6157,145 @@ mod tests {
             "{}",
             checks[1].message
         );
+    }
+
+    fn tilted(axis: Axis, angle_deg: f64, pivot: [f64; 3]) -> Option<Rotation> {
+        Some(Rotation {
+            axis,
+            angle_deg,
+            pivot,
+        })
+    }
+
+    #[test]
+    fn rotation_moves_points_about_the_pivot_line() {
+        let rotation = Rotation {
+            axis: Axis::Z,
+            angle_deg: 90.0,
+            pivot: [1.0, 0.0, 5.0],
+        };
+        let moved = rotation.forward([2.0, 0.0, 3.0]);
+        for (value, expected) in moved.into_iter().zip([1.0, 1.0, 3.0]) {
+            assert!((value - expected).abs() < 1e-12, "{moved:?}");
+        }
+        let back = rotation.inverse(moved);
+        for (value, expected) in back.into_iter().zip([2.0, 0.0, 3.0]) {
+            assert!((value - expected).abs() < 1e-12, "{back:?}");
+        }
+    }
+
+    #[test]
+    fn rotated_box_contains_and_bounds_its_turned_corners() {
+        // 原点を中心とする20×2×4 mmの板をx軸まわりに30°起こす。
+        let feature = Feature {
+            id: "plank".into(),
+            role: Role::Generic,
+            operation: Operation::Add,
+            shape: Shape::Box {
+                min: [-10., -1., -2.],
+                max: [10., 1., 2.],
+            },
+            rotation: tilted(Axis::X, 30.0, [0., 0., 0.]),
+        };
+        let (s, c) = 30f64.to_radians().sin_cos();
+        // 局所の(0, 0, 1.9)は、回すと(0, -s·1.9, c·1.9)へ移る。
+        assert!(feature.contains([0., -s * 1.9, c * 1.9]));
+        assert!(!feature.contains([0., 0., 1.9 / c + 0.05]));
+        assert!(!feature.contains([11., 0., 0.]));
+        let (low, high) = feature.aabb();
+        let reach_y = c * 1.0 + s * 2.0;
+        let reach_z = s * 1.0 + c * 2.0;
+        for (value, expected) in low.into_iter().zip([-10., -reach_y, -reach_z]) {
+            assert!((value - expected).abs() < 1e-12, "{low:?}");
+        }
+        for (value, expected) in high.into_iter().zip([10., reach_y, reach_z]) {
+            assert!((value - expected).abs() < 1e-12, "{high:?}");
+        }
+    }
+
+    #[test]
+    fn rotation_round_trips_and_widens_the_part_bounds() {
+        let mut m = model();
+        m.parts[0].features[0].rotation = tilted(Axis::Y, 45.0, [5., 0., 1.]);
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(
+            json.contains(r#""rotation":{"axis":"y","angle_deg":45.0"#),
+            "{json}"
+        );
+        let back = Model::from_json(&json).unwrap();
+        assert_eq!(
+            back.parts[0].features[0].rotation,
+            m.parts[0].features[0].rotation
+        );
+        // 10×2 mmの断面を45°回すと、xとzの半幅はどちらも(5+1)/√2となる。
+        let (low, high) = back.parts[0].bounds().unwrap();
+        let half = 6.0 / 2f64.sqrt();
+        for (value, expected) in low.into_iter().zip([5. - half, 0., 1. - half]) {
+            assert!((value - expected).abs() < 1e-12, "{low:?}");
+        }
+        for (value, expected) in high.into_iter().zip([5. + half, 10., 1. + half]) {
+            assert!((value - expected).abs() < 1e-12, "{high:?}");
+        }
+        // 回転を省いたfeatureは`rotation`を出力しない。
+        let plain = serde_json::to_value(&model().parts[0].features[0]).unwrap();
+        assert!(plain.get("rotation").is_none(), "{plain}");
+    }
+
+    #[test]
+    fn invalid_rotations_are_rejected() {
+        for angle in [f64::NAN, 361.0, -400.0] {
+            let mut m = model();
+            m.parts[0].features[0].rotation = tilted(Axis::X, angle, [0., 0., 0.]);
+            let json = serde_json::to_value(&m).unwrap().to_string();
+            assert!(Model::from_json(&json).is_err(), "{angle}");
+            assert!(m.validate().unwrap_err().contains("angle_deg"), "{angle}");
+        }
+        let mut m = model();
+        m.parts[0].features[0].rotation = tilted(Axis::X, 10.0, [2e6, 0., 0.]);
+        assert!(m.validate().unwrap_err().contains("coordinates"));
+        let mut value = serde_json::to_value(model()).unwrap();
+        value["parts"][0]["features"][0]["rotation"] =
+            json!({"axis": "x", "angle_deg": 10.0, "pivot": [0, 0, 0], "about": "x"});
+        assert!(Model::from_json(&value.to_string()).is_err());
+    }
+
+    #[test]
+    fn schema_15_cannot_contain_rotations() {
+        let mut v15 = serde_json::to_value(model()).unwrap();
+        v15["schema_version"] = 15.into();
+        assert_eq!(
+            Model::from_json(&v15.to_string()).unwrap().schema_version,
+            SCHEMA_VERSION
+        );
+        let mut m = model();
+        m.parts[0].features[0].rotation = tilted(Axis::Z, 15.0, [0., 0., 0.]);
+        let mut v15_rotated = serde_json::to_value(&m).unwrap();
+        v15_rotated["schema_version"] = 15.into();
+        assert!(
+            Model::from_json(&v15_rotated.to_string())
+                .unwrap_err()
+                .contains("rotation")
+        );
+    }
+
+    #[test]
+    fn snap_fit_and_connector_need_unrotated_boxes() {
+        let mut m = with_snap();
+        let beam = m.parts[1]
+            .features
+            .iter_mut()
+            .find(|f| f.id == "beam")
+            .unwrap();
+        beam.rotation = tilted(Axis::Z, 5.0, [10.75, 5., 9.]);
+        assert!(m.validate().unwrap_err().contains("unrotated"));
+
+        let mut m = with_connector();
+        let port = m.parts[0]
+            .features
+            .iter_mut()
+            .find(|f| f.id == "port")
+            .unwrap();
+        port.rotation = tilted(Axis::X, 5.0, [1., 10., 5.]);
+        assert!(m.validate().unwrap_err().contains("unrotated"));
     }
 }

@@ -860,7 +860,7 @@ pub(crate) fn part_contains(part: &Part, point: [f64; 3]) -> bool {
         part.features
             .iter()
             .filter(|f| f.operation == operation)
-            .any(|f| f.shape.contains(point))
+            .any(|f| f.contains(point))
     };
     inside(Operation::Add) && !inside(Operation::Cut)
 }
@@ -999,7 +999,7 @@ impl Refinement {
                     Shape::Box { .. } | Shape::Cylinder { .. } => continue,
                 };
                 let k = level(extent / (4.0 * CELLS_PER_RADIUS));
-                let (low, high) = feature.shape.aabb();
+                let (low, high) = feature.aabb();
                 let ranges = cell_ranges(&grid, low.map(|v| v - extent), high.map(|v| v + extent));
                 for z in ranges[2].clone() {
                     for y in ranges[1].clone() {
@@ -1040,9 +1040,11 @@ impl Refinement {
             column
         });
         let planes = std::array::from_fn(|axis| {
+            // 回したfeatureの外接boxの面は形状の面ではないため、面の候補に入れない。
             let mut values: Vec<f64> = part
                 .features
                 .iter()
+                .filter(|f| f.rotation.is_none())
                 .flat_map(|f| {
                     let (low, high) = f.shape.aabb();
                     [low[axis], high[axis]]
@@ -1779,7 +1781,7 @@ fn region_patches(
             let opening = part.features.iter().find(|f| f.id == connector.opening);
             match opening {
                 Some(feature) => {
-                    let (low, high) = feature.shape.aabb();
+                    let (low, high) = feature.aabb();
                     let (low, high) = grown(low, high);
                     Box::new(move |point| within(point, low, high))
                 }
@@ -4608,6 +4610,7 @@ mod tests {
                         min: [0.0; 3],
                         max: [length, width, height],
                     },
+                    rotation: None,
                 }],
                 material: Some("resin".into()),
                 adopted: plan.id.clone(),
@@ -5506,6 +5509,7 @@ mod tests {
                 min: [0.0, 0.0, 1.5],
                 max: [1.5, 24.0, 12.0],
             },
+            rotation: None,
         });
         model.parts[0].features.push(Feature {
             id: "pad".into(),
@@ -5515,6 +5519,7 @@ mod tests {
                 min: [9.0, 9.0, 1.5],
                 max: [15.0, 15.0, 6.0],
             },
+            rotation: None,
         });
         model.analyses.thermal.push(ThermalCase {
             id: "shell_heat".into(),

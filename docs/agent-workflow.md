@@ -8,7 +8,7 @@
 
 ```mermaid
 flowchart TD
-    A["1. 仕様・出典の確認 (typedsolid catalog --json)"] --> B["2. モデル記述 (Python API または IR v15 JSON)"]
+    A["1. 仕様・出典の確認 (typedsolid catalog --json)"] --> B["2. モデル記述 (Python API または IR v16 JSON)"]
     B --> C["3. 静的 Lint・姿勢確認 (typedsolid lint / orient / preflight --json)"]
     C -- "TS000〜TS013 検出・姿勢見直し" --> B
     C -- "エラーなし" --> D["4. 全検査 (typedsolid check --cache-dir .work/cache --json)"]
@@ -32,10 +32,10 @@ typedsolid catalog arduino_uno_r4_wifi --json
 
 ## 2. モデル記述の原則
 
-モデルは Python API または IR v15 JSON のいずれかで生成する。
+モデルは Python API または IR v16 JSON のいずれかで生成する。
 
-- **Python API**: 型注釈（`py.typed` 同梱）とヘルパー（`box_shell`、`mating_lip`、`vent_slits`、`standoff_gussets`、`grid_bin`、`grid_baseplate`、`tool_slots`、`cable_comb`、`hinge_joint`、`slider_joint`、`strap_hole`、`motor_mount`、`Placement`、`screw_fixing`、`connector_opening`、`snap_fit`）を用いて、形状と検査宣言を同時に組み立てる。
-- **IR v15 JSON**: `typedsolid schema -o .work/ir-v15.schema.json` で JSON Schema（Draft 2020-12）を取得し、準拠する JSON を生成する。生成した `model.json` はそのまま各サブコマンドへ渡せる。
+- **Python API**: 型注釈（`py.typed` 同梱）とヘルパー（`box_shell`、`mating_lip`、`vent_slits`、`standoff_gussets`、`grid_bin`、`grid_baseplate`、`tool_slots`、`cable_comb`、`hinge_joint`、`slider_joint`、`strap_hole`、`motor_mount`、`Placement`、`tilt_feature`、`screw_fixing`、`connector_opening`、`snap_fit`）を用いて、形状と検査宣言を同時に組み立てる。
+- **IR v16 JSON**: `typedsolid schema -o .work/ir-v16.schema.json` で JSON Schema（Draft 2020-12）を取得し、準拠する JSON を生成する。生成した `model.json` はそのまま各サブコマンドへ渡せる。
 
 記述時に守るべき条件:
 
