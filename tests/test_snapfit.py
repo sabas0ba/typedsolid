@@ -6,7 +6,7 @@ from pathlib import Path
 import unittest
 
 from typedsolid import (
-    Assembly, Box, Clearance, Fdm, Feature, Keepout, ManufacturingPlan, Material, Model, Move, Orientation, Part,
+    Assembly, Box, Chamfer, Clearance, Fdm, Feature, Keepout, ManufacturingPlan, Material, Model, Move, Orientation, Part,
     Policy, Step, snap_fit,
 )
 from typedsolid.cadquery import build
@@ -32,6 +32,11 @@ def clip(**overrides):
         width_mm=10.0, hook_mm=1.0, hook_length_mm=2.0,
     )
     return snap_fit("clip", **{**arguments, **overrides})
+
+
+def ramp(edge=(36.0, 10.0)) -> Feature:
+    """フックの下面 (z=10) から-Zへ1 mm伸びる45°の斜面。差し込むときに爪を押し広げる。"""
+    return Feature("clip_ramp", Chamfer("y", edge, (1.0, 1.0), (5.0, 15.0), ("plus_x", "minus_z")))
 
 
 def model(fixing=None, *, ledge: bool = True, base_extra=(), lid_extra=(), steps=(OPEN_LID,), plan=SIDEWAYS) -> Model:
@@ -71,6 +76,22 @@ class HelperTests(unittest.TestCase):
         _, hook = clip(deflection="plus_x", root=(10.0, 10.0, 30.0)).features
         # 梁はx=9.25〜10.75。+Xへたわんで外れるため、フックは-X側に付く。
         self.assertEqual((hook.shape.min[0], hook.shape.max[0]), (8.25, 9.25))
+
+    def test_hook_features_join_the_features_and_the_ir(self):
+        fixing = clip(hook_features=(ramp(),))
+        self.assertEqual([f.id for f in fixing.features], ["clip_beam", "clip_hook", "clip_ramp"])
+        self.assertEqual(fixing.snap.hook_features, ("clip_ramp",))
+        data = json.loads(model(fixing).to_json())
+        self.assertEqual(data["snap_fits"][0]["hook_features"], ["clip_ramp"])
+        self.assertEqual(Model.from_json(json.dumps(data)).snap_fits[0].hook_features, ("clip_ramp",))
+        # hook_featuresを持たないsnap fitは、v16と同じJSONを出す。
+        self.assertNotIn("hook_features", json.loads(model().to_json())["snap_fits"][0])
+
+    def test_hook_features_must_touch_the_hook(self):
+        with self.assertRaisesRegex(ValueError, "does not touch the hook"):
+            model(clip(hook_features=(ramp(edge=(20.0, 10.0)),))).to_json()
+        with self.assertRaises(ValueError):
+            clip(hook_features=(replace(ramp(), operation="cut"),))
 
     def test_invalid_arguments_are_rejected(self):
         for overrides in (dict(deflection="plus_z"), dict(hook_length_mm=0.0), dict(hook_length_mm=20.0)):
@@ -178,6 +199,19 @@ class SnapFitTests(unittest.TestCase):
         result = build(replace(two, parts=(two.parts[0], lid), snap_fits=(right.snap, snap)))
         self.assertEqual(failing(result), set())
         self.assertEqual(failing(result, "disassembly_path"), set())
+
+    def test_ramp_deflects_with_the_hook(self):
+        result = build(model(clip(hook_features=(ramp(),))))
+        self.assertEqual(failing(result), set())
+        self.assertEqual(failing(result, "disassembly_path"), set())
+        # フックの直方体だけで梁の長さを測るため、ひずみは斜面のないクリップと同じ。
+        self.assertIn("0.006944", snap_checks(result)["strain"]["message"])
+
+    def test_ramp_left_out_of_the_hook_stays_and_catches_the_ledge(self):
+        # 同じ斜面をフックと一緒にたわむfeatureに数えないと、斜面は蓋と一緒に上がり爪に当たる。
+        result = build(model(lid_extra=(ramp(),)))
+        self.assertEqual(failing(result), set())
+        self.assertEqual(failing(result, "disassembly_path"), {"open_lid/lid/0/base"})
 
     def test_cut_through_the_beam_is_reported(self):
         slot = Feature("slot", Box((30, 0, 20), (40, 20, 21)), operation="cut")

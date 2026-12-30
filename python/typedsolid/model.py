@@ -432,6 +432,8 @@ class SnapFit:
     beamとhookはpartのadd boxのfeature id。length_directionは梁の根元から先端への向き、
     deflectionは外すときにフックが動く向きで、deflection_mmだけたわませると外れる。
     stepはpartかmateの一方を動かし、この結合を外す分解stepである。
+    hook_featuresはフックの直方体に接し、フックと一緒にたわむpartのadd featureのidで、
+    差し込み側の斜面や造形で下を向く面の面取りに使う。梁の寸法は梁とフックの直方体から求める。
     """
 
     id: str
@@ -443,6 +445,7 @@ class SnapFit:
     deflection_mm: float
     mate: str
     step: str
+    hook_features: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -815,7 +818,7 @@ class Model:
     parts: tuple[Part, ...]
     keepouts: tuple[Keepout, ...] = ()
     policy: Policy = field(default_factory=Policy)
-    schema_version: int = 16
+    schema_version: int = 17
     units: Literal["mm"] = "mm"
     # 後から加えたfieldは末尾に置き、既存の位置引数 (parts, keepouts, policy) を保つ。
     assembly: Assembly = field(default_factory=Assembly)
@@ -934,7 +937,10 @@ class Model:
             )
             for item in data.get("materials", ())
         )
-        snap_fits = tuple(SnapFit(**item) for item in data.get("snap_fits", ()))
+        snap_fits = tuple(
+            SnapFit(**{**item, "hook_features": tuple(item.get("hook_features", ()))})
+            for item in data.get("snap_fits", ())
+        )
         connectors = tuple(
             Connector(
                 id=item["id"],

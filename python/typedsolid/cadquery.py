@@ -381,8 +381,9 @@ def _exit_distance(
 class _Snap:
     """snap fit 1件の形状。
 
-    hookとbeamはcutを反映した実体、deflectedはフックをたわませた位置に置いたもの、
-    envelopeは梁をたわむ向きへdeflection_mmだけ掃引した、曲がった梁を含む包絡である。
+    hookはフックの直方体とhook_featuresの、beamは梁の、cutを反映した実体である。
+    deflectedはフックをたわませた位置に置いたもの、envelopeは梁をたわむ向きへ
+    deflection_mmだけ掃引した、曲がった梁を含む包絡である。
     """
 
     data: dict
@@ -406,9 +407,13 @@ def _snap_shapes(data: dict, shapes: dict[str, cq.Shape]) -> list[_Snap]:
         features = parts[snap["part"]]["features"]
         by_id = {feature["id"]: feature for feature in features}
         shape = shapes[snap["part"]]
-        hook = shape.intersect(_feature_solid(by_id[snap["hook"]]))
+        hook_region = _feature_solid(by_id[snap["hook"]])
+        for feature_id in snap.get("hook_features", ()):
+            hook_region = hook_region.fuse(_feature_solid(by_id[feature_id]))
+        hook = shape.intersect(hook_region)
         beam = shape.intersect(_feature_solid(by_id[snap["beam"]]))
-        others = [f for f in features if f["id"] not in (snap["beam"], snap["hook"])]
+        moving = {snap["beam"], *_hook_ids(snap)}
+        others = [f for f in features if f["id"] not in moving]
         rest = _shape_of(others) if any(f["operation"] == "add" for f in others) else None
         axis = AXES.index(snap["deflection"][-1])
         signed = snap["deflection_mm"] if snap["deflection"].startswith("plus") else -snap["deflection_mm"]
@@ -417,12 +422,17 @@ def _snap_shapes(data: dict, shapes: dict[str, cq.Shape]) -> list[_Snap]:
     return result
 
 
+def _hook_ids(snap: dict) -> list[str]:
+    """フックと一緒にたわむfeatureのid。フックの直方体とhook_featuresである。"""
+    return [snap["hook"], *snap.get("hook_features", ())]
+
+
 def _released(part: dict, snaps: list[_Snap]) -> cq.Shape:
     """同じstepで外すsnap fitのフックをすべてたわませ、梁の包絡を加えた部品。
 
     経路に沿って掃引されるため、途中の障害物も曲がった梁との干渉として検出する。
     """
-    hooks = {snap.data["hook"] for snap in snaps}
+    hooks = {feature_id for snap in snaps for feature_id in _hook_ids(snap.data)}
     shape = _shape_of([f for f in part["features"] if f["id"] not in hooks])
     for snap in snaps:
         shape = shape.fuse(snap.envelope).fuse(snap.deflected)

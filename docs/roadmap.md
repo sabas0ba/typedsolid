@@ -34,7 +34,7 @@ TypedSolid のマイルストーンごとの実装状況と未対応範囲をま
 - 分解手順（`Assembly` / `Step`）と着脱経路・分離検査（`disassembly_path`、`disassembly_separation`）
 - 任意方向の工具・ケーブル・キープアウト掃引（`Sweep`）と `after_step` による状態別評価
 - ネジ固定（セルフタップ、熱圧入インサート、座ぐり穴、`fastener_fit`、`fastener_release`）と設計プロファイル（`Profile`）
-- 矩形断面片持ち梁のスナップフィット（`snap_fit`）
+- 矩形断面片持ち梁のスナップフィット（`snap_fit`）。フックと一緒にたわむ斜面・面取り（`hook_features`、IR v17）
 - 物理可動機構の動作域干渉検査（`mechanism_motion`）、ストラップ穴強度（`strap_strength`）、熱連成寸法公差（`dimensional_tolerance`）
 
 ## 製造案とマルチプロセス対応（完了）
@@ -50,7 +50,7 @@ TypedSolid のマイルストーンごとの実装状況と未対応範囲をま
 - **薄肉壁要素と八分木局所細分**: 軸平行薄板の 1 要素表現（`BoxMesh`）、非壁薄肉部と丸み・面取り周辺の八分木細分、smoothed aggregation 代数的マルチグリッド（AMG）ソルバ
 - **可視化**: 断面図 SVG、隠線処理済み投影図 SVG、単体 HTML の WebGL 3D ビューア（断面スライス、解析分布の OKLab 色分け、未判定近傍の斜線表示）
 - **整理・収納ヘルパー**: `grid_bin`、`grid_baseplate`、`tool_slots`、`cable_comb` と作例 `examples/desk_organizer.py`
-- **CLI・Linter・公開**: 統合 CLI（`typedsolid`）、静的 CAD Linter（`TS000`〜`TS013`）、IR v16 JSON Schema、ライブ監視付きローカル 3D ビューア、および GitHub Actions によるドキュメントサイト・オンライン 3D デモの GitHub Pages 公開
+- **CLI・Linter・公開**: 統合 CLI（`typedsolid`）、静的 CAD Linter（`TS000`〜`TS013`）、IR v17 JSON Schema、ライブ監視付きローカル 3D ビューア、および GitHub Actions によるドキュメントサイト・オンライン 3D デモの GitHub Pages 公開
 
 ## 未対応・今後の検討事項
 

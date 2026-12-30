@@ -72,7 +72,7 @@ Rust 単体テストは `typedsolid-core` を対象とし、PyO3 バインディ
 .venv/bin/typedsolid inspect examples/uno_r4_enclosure.py
 .venv/bin/typedsolid preflight examples/uno_r4_enclosure.py
 .venv/bin/typedsolid catalog arduino_uno_r4_wifi
-.venv/bin/typedsolid schema -o .work/ir-v16.schema.json
+.venv/bin/typedsolid schema -o .work/ir-v17.schema.json
 .venv/bin/typedsolid cache clear .work/cache
 
 # 全検査・3D ビューア・成果物出力
@@ -208,12 +208,14 @@ profile = Profile(
 スナップフィットは `snap_fit`、コネクタ開口は `connector_opening`、基板寸法は `board` を使う。詳細は [設計（スナップフィットの検査）](design.md#スナップフィットの検査)、[設計（コネクタ開口の検査）](design.md#コネクタ開口の検査)、[部品カタログ](catalog.md) を参照する。
 
 ```python
-from typedsolid import PlugSource, board, connector_opening, snap_fit
+from typedsolid import Chamfer, Feature, PlugSource, board, connector_opening, snap_fit
 
 clip = snap_fit(
     "clip_right", part="lid", mate="tray", step="open_lid", root=(35.25, 10.0, 30.0),
     length_direction="minus_z", deflection="minus_x", length_mm=20.0, thickness_mm=1.5,
     width_mm=10.0, hook_mm=1.0, hook_length_mm=2.0,
+    # フック下面の差し込み側の斜面。フックと一緒にたわむ。
+    hook_features=(Feature("clip_right_ramp", Chamfer("y", (36.0, 10.0), (1.0, 1.0), (5.0, 15.0), ("plus_x", "minus_z"))),),
 )
 
 pi = board("raspberry_pi_4_model_b")

@@ -218,6 +218,6 @@ class ModelTests(unittest.TestCase):
             _native.normalize_model(json.dumps(data))
 
     def test_wrong_units_and_schema_rejected(self):
-        for model in [replace(block(), units="in"), replace(block(), schema_version=17)]:
+        for model in [replace(block(), units="in"), replace(block(), schema_version=18)]:
             with self.assertRaises(ValueError):
                 model.to_json()
